@@ -53,9 +53,15 @@ ui <- fluidPage(
 )
 
 server <- function(input, output) {
-  load(url(
-    "https://raw.githubusercontent.com/aml4td/website/main/RData/all_penalties.RData"
-  ))
+  # The file is xz-compressed, which load(url()) can't read.
+  rdata <- tempfile(fileext = ".RData")
+  download.file(
+    "https://raw.githubusercontent.com/aml4td/forested_data/main/results/forested_penalized.RData",
+    rdata,
+    mode = "wb",
+    quiet = TRUE
+  )
+  load(rdata)
 
   output$plot <-
     renderPlot(
