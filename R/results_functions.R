@@ -1,20 +1,18 @@
 # Model results from separate GitHub repos (e.g. aml4td/forested_data), kept
 # in the user's cache directory so that chapters don't refit or store them
-# here. Each data set is downloaded once as a tarball of `ref` and extracted to
-# <cache>/<data set>_results, keeping the repo's layout (results/,
-# processed-data/, ...).
+# here. Each data set is downloaded once as a tarball of the repo's most recent
+# GitHub release and extracted to <cache>/<data set>_results, keeping the
+# repo's layout (results/, processed-data/, ...).
 
 # `prefixes` are the starts of the file stems that each repo holds; they let
 # results_load() find the repo from the stem alone.
 results_repos <- list(
   forested = list(
     repo = "aml4td/forested_data",
-    ref = "file-archive",
     prefixes = "forested_"
   ),
   powerlifting = list(
     repo = "aml4td/powerlifting_data",
-    ref = "file-archive",
     prefixes = c("bench_", "weight_lifting")
   )
 )
@@ -50,19 +48,69 @@ results_cache_dir <- function(dataset) {
   file.path(tools::R_user_dir("aml4td", "cache"), paste0(dataset, "_results"))
 }
 
-# The API tarball endpoint works for public repos without a token and for
-# private repos with one.
-results_archive_url <- function(dataset) {
-  info <- results_repo(dataset)
-  paste0("https://api.github.com/repos/", info$repo, "/tarball/", info$ref)
-}
-
 github_token <- function() {
   token <- Sys.getenv("GITHUB_PAT", Sys.getenv("GITHUB_TOKEN"))
   if (!nzchar(token)) {
     return(NULL)
   }
   token
+}
+
+# Download a GitHub API URL to `dest`. The API works for public repos without a
+# token and for private repos with one.
+github_download <- function(url, dest, what, call = rlang::caller_env()) {
+  headers <- NULL
+  token <- github_token()
+  if (!is.null(token)) {
+    headers <- c(Authorization = paste("token", token))
+  }
+
+  # download.file() reports HTTP errors (e.g. 404) as warnings; keep the last
+  # one for the error message instead of printing them all.
+  problem <- character()
+  status <- try(
+    withCallingHandlers(
+      utils::download.file(
+        url,
+        dest,
+        mode = "wb",
+        quiet = TRUE,
+        headers = headers
+      ),
+      warning = function(w) {
+        problem <<- conditionMessage(w)
+        invokeRestart("muffleWarning")
+      }
+    ),
+    silent = TRUE
+  )
+  if (inherits(status, "try-error") || status != 0) {
+    cli::cli_abort(
+      c(
+        "Could not download {what}.",
+        "x" = "{problem}",
+        "i" = "URL: {.url {url}}",
+        "i" = "The repo needs a published release. For a private repo, set {.envvar GITHUB_PAT} to a GitHub token."
+      ),
+      call = call
+    )
+  }
+  invisible(dest)
+}
+
+# The tag of the repo's most recent release (GitHub's "Latest" label)
+results_latest_tag <- function(dataset) {
+  info <- results_repo(dataset)
+  url <- paste0("https://api.github.com/repos/", info$repo, "/releases/latest")
+  json <- tempfile(fileext = ".json")
+  on.exit(unlink(json), add = TRUE)
+  github_download(url, json, what = paste("the latest", dataset, "release"))
+  jsonlite::fromJSON(json)$tag_name
+}
+
+results_archive_url <- function(dataset, tag = results_latest_tag(dataset)) {
+  info <- results_repo(dataset)
+  paste0("https://api.github.com/repos/", info$repo, "/tarball/", tag)
 }
 
 # Download the archive for `dataset` and put its contents in the cache,
@@ -82,41 +130,9 @@ download_results <- function(dataset, url = results_archive_url(dataset)) {
   old_opts <- options(timeout = max(1200, getOption("timeout")))
   on.exit(options(old_opts), add = TRUE)
 
-  headers <- NULL
-  token <- github_token()
-  if (!is.null(token)) {
-    headers <- c(Authorization = paste("token", token))
-  }
-
   tarball <- file.path(staging, "archive.tar.gz")
   cli::cli_inform("Downloading the {dataset} results from {.url {url}}")
-  # download.file() reports HTTP errors (e.g. 404) as warnings; keep the last
-  # one for the error message instead of printing them all.
-  problem <- character()
-  status <- try(
-    withCallingHandlers(
-      utils::download.file(
-        url,
-        tarball,
-        mode = "wb",
-        quiet = TRUE,
-        headers = headers
-      ),
-      warning = function(w) {
-        problem <<- conditionMessage(w)
-        invokeRestart("muffleWarning")
-      }
-    ),
-    silent = TRUE
-  )
-  if (inherits(status, "try-error") || status != 0) {
-    cli::cli_abort(c(
-      "Could not download the {dataset} results.",
-      "x" = "{problem}",
-      "i" = "URL: {.url {url}}",
-      "i" = "For a private repo, set {.envvar GITHUB_PAT} to a GitHub token."
-    ))
-  }
+  github_download(url, tarball, what = paste("the", dataset, "results"))
 
   utils::untar(tarball, exdir = staging)
   top <- list.dirs(staging, recursive = FALSE)
