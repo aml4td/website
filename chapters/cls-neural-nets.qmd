@@ -11,6 +11,7 @@ knitr:
 #| include: false
 
 source("../R/_common.R")
+source("../R/results_functions.R")
 
 # ------------------------------------------------------------------------------
 
@@ -43,8 +44,8 @@ cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
-load("../RData/optimizers.RData")
+results_load("forested_data")
+results_load("forested_loss_examples")
 load("../RData/dat_2d.RData")
 
 # ------------------------------------------------------------------------------
@@ -872,8 +873,63 @@ However, if we have a small dataset, a low-to-medium-complexity architecture, or
 #| label: load-forested-mlp
 #| include: false
 
-# Code in R/forested_mlp.R
-load("../RData/forested_mlp.RData")
+# The workflow set is fit by R/model-mlp.R in aml4td/forested_data
+results_load("forested_mlp_res_set")
+mlp_grid_res <- forested_mlp_res_set
+
+mlp_ranks <-
+  mlp_grid_res |>
+  rank_results(rank_metric = "brier_class")
+
+mlp_best_mtr <-
+  mlp_grid_res |>
+  mutate(.metrics = map(result, ~ collect_metrics(.x))) |>
+  select(wflow_id, .metrics) |>
+  unnest(.metrics)
+
+mlp_collect <-
+  mlp_grid_res |>
+  mutate(epochs = map(result, ~ collect_extracts(.x))) |>
+  select(wflow_id, epochs) |>
+  unnest(epochs) |>
+  filter(map_lgl(.extracts, ~ inherits(.x, "data.frame"))) |>
+  unnest(.extracts)
+
+epoch_actual <- mlp_collect
+
+mlp_collect <-
+  mlp_collect |>
+  summarize(
+    epoch_min = min(epoch_actual),
+    epoch_max = max(epoch_actual),
+    epoch_mean = mean(epoch_actual),
+    epoch_sd = sd(epoch_actual),
+    num_param = mean(num_param),
+    .by = c(.config, wflow_id)
+  )
+
+brier_and_params <-
+  full_join(mlp_ranks, mlp_collect, by = join_by(wflow_id, .config)) |>
+  filter(.metric == "brier_class") |>
+  # some models failed
+  filter(!is.na(num_param))
+
+best_id <-
+  mlp_ranks |>
+  filter(.metric == "brier_class") |>
+  slice_min(mean, n = 5) |>
+  inner_join(
+    brier_and_params |> select(wflow_id, .config, num_param),
+    by = join_by(wflow_id, .config)
+  ) |>
+  slice_min(num_param, n = 1) |>
+  pluck("wflow_id")
+
+mlp_best_res <-
+  mlp_grid_res |>
+  extract_workflow_set_result(id = best_id)
+
+mlp_best_config <- select_best(mlp_best_res, metric = "brier_class")
 
 brier_param_cor <-
   cor(brier_and_params$mean, brier_and_params$num_param, method = "spearman") |>

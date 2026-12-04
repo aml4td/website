@@ -10,6 +10,7 @@ knitr:
 #| label: cls-trees-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 source("../R/_themes.R")
 source("../R/_themes_ggplot.R")
 source("../R/_themes_gt.R")
@@ -48,7 +49,7 @@ source("../R/compare_models.R")
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
+results_load("forested_data")
 
 # fmt: skip
 forest_rows <- 
@@ -100,7 +101,7 @@ ce_par <- -(pr_1 * log2(pr_1) + pr_2 * log2(pr_2))
 # ------------------------------------------------------------------------------
 # Load pre-split grids
 
-load("../RData/forested_split_examples.RData")
+results_load("forested_split_examples")
 split_best <-
   forested_split_examples |>
   slice_max(value, by = metric) |>
@@ -1401,6 +1402,15 @@ These models require minimal maintenance; they require almost no data preprocess
 The downside to these models is that their split selection is biased towards predictors with higher information content (i.e., many unique values). Despite this, CART is a staple of ML modeling. 
 
 ```{r}
+#| label: forest-cart-load
+#| include: false
+# Fit by R/model-cart.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_cart_res")
+forest_cart_res <- forested_cart_res
+```
+
+```{r}
 #| label: forest-cart
 #| include: false
 #| cache: true
@@ -1413,11 +1423,6 @@ cart_spec <-
   set_mode("classification")
 
 cart_wflow <- workflow(class ~ ., cart_spec)
-
-cart_param <-
-  cart_wflow |>
-  extract_parameter_set_dials() |>
-  update(tree_depth = tree_depth(c(1, 30)))
 
 cart_extract <- function(x) {
   require(tidymodels)
@@ -1451,21 +1456,6 @@ cart_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
-forest_cart_res <-
-  cart_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    param_info = cart_param,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = cart_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
 forest_cart_best <- select_best(forest_cart_res, metric = "brier_class")
 
 forest_cart_pred <-
@@ -1477,6 +1467,15 @@ forest_cart_pred <-
 forest_cart_mtr_ex <-
   forest_cart_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-c5-load
+#| include: false
+# Fit by R/model-c5.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_c5_res")
+forest_c5_res <- forested_c5_res
 ```
 
 ```{r}
@@ -1525,21 +1524,6 @@ c5_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
-
-forest_c5_res <-
-  c5_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = c5_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
 forest_c5_best <- select_best(forest_c5_res, metric = "brier_class")
 
 forest_c5_pred <-
@@ -1554,64 +1538,18 @@ forest_c5_mtr_ex <-
 ```
 
 ```{r}
+#| label: forest-c5rules-load
+#| include: false
+# Fit by R/model-c5rules.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_c5rules_res")
+forest_c5rules_res <- forested_c5rules_res
+```
+
+```{r}
 #| label: forest-c5rules
 #| include: false
 #| cache: true
-c5rules_spec <-
-  decision_tree(min_n = tune()) |>
-  set_engine("C5.0", CF = tune(), rules = TRUE) |>
-  set_mode("classification")
-
-c5rules_wflow <- workflow(class ~ ., c5rules_spec)
-
-c5rules_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  mold <- x$pre$mold
-  train_data <- dplyr::bind_cols(mold$outcomes, mold$predictors)
-  fit <- extract_fit_engine(x)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules(data = train_data) |>
-    dplyr::mutate(
-      terms = purrr::map_chr(rules, rlang::expr_deparse, width = 10^4),
-      terms = strsplit(terms, split = "&"),
-      num_terms = purrr::map_int(terms, length)
-    ) |>
-    dplyr::summarize(
-      `Mean Rule Size` = mean(num_terms),
-      `# Rules` = length(num_terms)
-    ) |>
-    tidyr::pivot_longer(
-      c(`Mean Rule Size`, `# Rules`),
-      names_to = ".metric",
-      values_to = ".estimate"
-    ) |>
-    dplyr::mutate(.estimator = "none")
-  dplyr::bind_rows(preds, rules)
-}
-
-forest_c5rules_res <-
-  c5rules_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = c5rules_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
 forest_c5rules_best <- select_best(forest_c5rules_res, metric = "brier_class")
 
 forest_c5rules_pred <-
@@ -1623,6 +1561,15 @@ forest_c5rules_pred <-
 forest_c5rules_mtr_ex <-
   forest_c5rules_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-cit-load
+#| include: false
+# Fit by R/model-cit.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_cit_res")
+forest_cit_res <- forested_cit_res
 ```
 
 ```{r}
@@ -1648,14 +1595,6 @@ cit_rec <-
   step_other(county, threshold = 0.14)
 
 cit_wflow <- workflow(cit_rec, cit_spec)
-
-cit_param <-
-  cit_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    mincriterion = conditional_min_criterion(c(0.80, .99), trans = NULL),
-    testtype = conditional_test_type(c("Univariate", "Bonferroni"))
-  )
 
 cit_extract <- function(x) {
   require(tidymodels)
@@ -1691,22 +1630,6 @@ cit_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
-
-forest_cit_res <-
-  cit_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    param_info = cit_param,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = cit_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
 forest_cit_best <- select_best(forest_cit_res, metric = "brier_class")
 
 forest_cit_pred <-
@@ -1718,6 +1641,15 @@ forest_cit_pred <-
 forest_cit_mtr_ex <-
   forest_cit_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-oblique-tree-load
+#| include: false
+# Fit by R/model-obl.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_obl_res_set")
+forested_obl_set_res <- forested_obl_res_set
 ```
 
 ```{r}
@@ -1749,53 +1681,6 @@ obl_extract <- function(x) {
   )
   dplyr::bind_rows(preds, rules)
 }
-
-obl_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf") |>
-  set_mode("classification")
-
-ridge_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 0)
-obl_ridge_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!ridge_ctrl) |>
-  set_mode("classification")
-
-glmn_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 1 / 2)
-obl_glmn_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!glmn_ctrl) |>
-  set_mode("classification")
-
-lasso_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 1)
-obl_lasso_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!lasso_ctrl) |>
-  set_mode("classification")
-
-forested_obl_set_res <-
-  workflow_set(
-    preproc = list(basic = class ~ .),
-    models = list(
-      Unpenalized = obl_spec,
-      Ridge = obl_ridge_spec,
-      glmnet = obl_glmn_spec,
-      Lasso = obl_lasso_spec
-    )
-  ) |>
-  workflow_map(
-    resamples = forested_rs,
-    grid = tibble(min_n = (1:50) * 2),
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = obl_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr,
-    verbose = TRUE,
-    seed = 1287
-  )
 
 forest_obl_res <- forested_obl_set_res |>
   extract_workflow_set_result("basic_Ridge")

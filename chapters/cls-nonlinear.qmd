@@ -10,6 +10,7 @@ knitr:
 #| label: cls-nonlinear-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 
 # ------------------------------------------------------------------------------
 
@@ -47,8 +48,8 @@ cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
-load("../RData/optimizers.RData")
+results_load("forested_data")
+results_load("forested_loss_examples")
 
 # ------------------------------------------------------------------------------
 # Gradient descent helpers
@@ -212,38 +213,9 @@ daemons(6)
 #| include: false
 #| cache: false
 #| warning: false
-nb_rec <-
-  recipe(class ~ ., data = forested_train) |>
-  step_predictor_best(
-    all_predictors(),
-    score = "imp_rf",
-    prop_terms = tune()
-  )
-
-nb_wflow <- workflow(nb_rec, naive_Bayes(smoothness = tune(), Laplace = 1))
-
-get_filter_info <- function(x) x |> extract_recipe() |> tidy(number = 1)
-
-ctrl_nb <-
-  control_grid(
-    save_pred = TRUE,
-    save_workflow = TRUE,
-    extract = get_filter_info,
-    parallel_over = "resamples"
-  )
-
-set.seed(872)
-forest_nb_res <-
-  nb_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = crossing(
-      smoothness = seq(0.5, 1.5, by = 0.2),
-      prop_terms = (1:5 / 5)
-    ),
-    metrics = cls_mtr,
-    control = ctrl_nb
-  )
+# Fit by R/model-nb.R in aml4td/forested_data
+results_load("forested_nb_res")
+forest_nb_res <- forested_nb_res
 ```
 
 ```{r}
@@ -569,9 +541,19 @@ MARS performs automatic feature selection: if a predictor is never used in a bas
 For using MARS with FDA with our forestation data, we initially generated a total of 200 features (apart from the intercept) during the growing phase. To tune the model, we considered additive and interaction models as well as using forward and backward removal strategies for the pruning phase. The number of retained terms was optimized to be between 2 and 50 final model terms. 
 
 ```{r}
+#| label: forested-fda-load
+#| include: false
+# Fit by R/model-fda.R in aml4td/forested_data. Kept out of the cached chunk
+# below since knitr's cache doesn't see objects made by assign().
+results_load("forested_fda_res")
+forest_fda_res <- forested_fda_res
+```
+
+```{r}
 #| label: forested-fda
 #| include: false
 #| cache: true
+# The workflow is refit with chosen parameters in the fda-details chunk
 fda_spec <-
   discrim_flexible(
     num_terms = tune(),
@@ -581,28 +563,6 @@ fda_spec <-
   set_engine("earth", nk = 201)
 
 fda_wflow <- workflow(class ~ ., fda_spec)
-
-fda_param <-
-  fda_wflow |>
-  extract_parameter_set_dials() |>
-  update(num_terms = num_terms(c(2, 100)))
-
-shears <- c("backward", "forward")
-
-set.seed(872)
-forest_fda_res <-
-  fda_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = crossing(num_terms = 2:50, prod_degree = 1:2, prune_method = shears),
-    param_info = fda_param,
-    metrics = cls_mtr,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      parallel_over = "everything"
-    )
-  )
 ```
 
 ```{r}
@@ -1006,56 +966,18 @@ dists |>
 Outside of preprocessing methods, the primary tuning parameters are the number of neighbors, the weighting function, and the distance degree (if using a Minkowski distance). Recall from @fig-irrelevant-predictors that KNN models can be harmed when used with irrelevant predictors. As will be seen with these data, tuning an initial feature selection filter can improve model quality. 
 
 ```{r}
+#| label: forested-knn-load
+#| include: false
+# Fit by R/model-knn.R in aml4td/forested_data. Kept out of the cached chunk
+# below since knitr's cache doesn't see objects made by assign().
+results_load("forested_knn_res")
+forest_knn_res <- forested_knn_res
+```
+
+```{r}
 #| label: forested-knn
 #| include: false
 #| cache: true
-knn_spec <-
-  nearest_neighbor(
-    neighbors = tune(),
-    dist_power = tune(),
-    weight_func = tune()
-  ) |>
-  set_mode("classification")
-
-encode_rec <-
-  recipe(class ~ ., data = forested_train) |>
-  step_predictor_best(
-    all_numeric_predictors(),
-    score = "imp_rf",
-    prop_terms = tune()
-  ) |>
-  step_lencode_mixed(county, outcome = "class") |>
-  step_orderNorm(all_numeric_predictors())
-
-knn_wflow <- workflow(encode_rec, knn_spec)
-
-kern_vals <- c("rectangular", "triangular", "cos", "gaussian", "inv")
-
-knn_param <-
-  knn_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    neighbors = neighbors(c(2, 50)),
-    weight_func = weight_func(kern_vals)
-  )
-
-cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
-
-set.seed(872)
-forest_knn_res <-
-  knn_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 50,
-    param_info = knn_param,
-    metrics = cls_mtr,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      parallel_over = "everything"
-    )
-  )
-
 knn_best_res <- show_best(forest_knn_res, metric = "brier_class")
 
 forest_knn_mtr <-
