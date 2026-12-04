@@ -209,5 +209,48 @@ names_zero_padded <- function(num, prefix = "x", call = rlang::caller_env()) {
 
 # ------------------------------------------------------------------------------
 
+# Basemap for leaflet maps
+
+# CARTO has required an API key on its basemap tiles since September 2026 and
+# `leaflet::addProviderTiles()` cannot pass one, so the tile URL is built here.
+# The key is read from the environment to keep it out of the repository. It is
+# still visible in the rendered HTML, so restrict it to the site's host in the
+# CARTO basemaps dashboard.
+carto_api_key <- function(call = rlang::caller_env()) {
+  key <- Sys.getenv("CARTO_API_KEY")
+  if (!nzchar(key)) {
+    cli::cli_abort(
+      c(
+        "A CARTO basemaps API key is needed to draw the maps.",
+        "i" = "Set {.envvar CARTO_API_KEY} in {.file ~/.Renviron} (e.g., with
+               {.run usethis::edit_r_environ()}) and restart R.",
+        "i" = "A key can be requested at {.url https://carto.com/basemaps/apikey/}."
+      ),
+      call = call
+    )
+  }
+  key
+}
+
+add_carto_tiles <- function(map, style = "light_nolabels") {
+  url <- paste0(
+    "https://{s}.basemaps.cartocdn.com/",
+    style,
+    "/{z}/{x}/{y}{r}.png?key=",
+    carto_api_key()
+  )
+  leaflet::addTiles(
+    map,
+    urlTemplate = url,
+    attribution = paste(
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      'contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
+    ),
+    options = leaflet::tileOptions(subdomains = "abcd", maxZoom = 20)
+  )
+}
+
+# ------------------------------------------------------------------------------
+
 log_2_breaks <- scales::trans_breaks("log2", function(x) 2^x)
 log_2_labs <- scales::trans_format("log2", scales::math_format(2^.x))
