@@ -96,66 +96,6 @@ val_roc_curves <- function(x, prev = NULL) {
 
 is_m1_mac <- Sys.info()["machine"] == "arm64"
 
-# ------------------------------------------------------------------------------
-# Try to avoid repetition when saving
-
-save_new_version <- function(x, pth, verbose) {
-  if (!file.exists(pth)) {
-    return(TRUE)
-  }
-  load(pth)
-  obj_name <- basename(pth)
-  obj_name <- gsub(".RData", "", obj_name, fixed = TRUE)
-  diffs <-
-    waldo::compare(
-      get(obj_name),
-      x,
-      ignore_srcref = TRUE,
-      ignore_function_env = TRUE,
-      ignore_formula_env = TRUE
-    )
-  if (verbose) {
-    cat(cli::rule(obj_name), "\n")
-    print(diffs)
-  }
-  length(diffs) > 0
-}
-
-save_obj <- function(x, verbose = FALSE) {
-  cl <- match.call()
-  nm <- as.character(cl$x)
-  assign(nm, x)
-  file_nm <- glue::glue("../RData/{nm}.RData")
-
-  # are there differences?
-  should_save <- try(save_new_version(x, file_nm, verbose), silent = TRUE)
-  if (inherits(should_save, "try-error")) {
-    should_save <- TRUE
-  }
-  if (should_save) {
-    save(
-      list = nm,
-      file = file_nm,
-      version = 3,
-      compress = TRUE,
-      compression_level = 9
-    )
-  }
-  invisible(file.exists(nm))
-}
-
-save_if_missing <- function(x) {
-  cl <- match.call()
-  nm <- as.character(cl$x)
-  assign(nm, x)
-  file_nm <- glue::glue("../RData/{nm}.RData")
-  nm_exists <- file.exists(file_nm)
-  if (!nm_exists) {
-    save(x, file = file_nm)
-  }
-  invisible(x)
-}
-
 export_resamples <- function(x, label = NULL) {
   if (inherits(x, "tune_results")) {
     cl <- match.call()
