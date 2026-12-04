@@ -198,17 +198,6 @@ where $C_{x}$ is the number of levels of the qualitative predictor and $x_k$ and
 Despite the potentially unrealistic assumption of conditional independence among predictors, naive Bayes classifiers can demonstrate competitive predictive performance with other methods.  In addition, naive Bayes models can be computationally efficient since many of the calculations can be done in parallel.  Depending on how the conditional densities are computed, they can be easily added to database tables, and the final prediction can be executed using highly efficient SQL.
 
 ```{r}
-#| label: fewer-workers
-#| include: false
-# The naive Bayes calculations will use a lot of memory. We'll reduce
-# the number of parallel workers for now so that we don't take up
-# too much system memory
-
-daemons(0)
-daemons(6)
-```
-
-```{r}
 #| label: forested-nb
 #| include: false
 #| cache: false
@@ -563,12 +552,6 @@ fda_spec <-
 fda_wflow <- workflow(class ~ ., fda_spec)
 ```
 
-```{r}
-#| label: reset-workers
-#| include: false
-daemons(0)
-daemons(parallel::detectCores())
-```
 
 ```{r}
 #| label: fda-details
@@ -1129,60 +1112,10 @@ A Bayesian model was created using Gaussian priors to estimate the posterior dis
 ```{r}
 #| label: cls-nonlinear-compare
 #| include: false
-daemons(0)
 
-forested_knn_set_res <- as_workflow_set(
-  KNN = forested_knn_res |> butcher::butcher()
-)
-forested_nb_set_res <- as_workflow_set(
-  "naive Bayes" = forested_nb_res |> butcher::butcher()
-)
-forested_fda_set_res <- as_workflow_set(
-  "FDA" = forested_fda_res |> butcher::butcher()
-)
-
-# Models from the previous chapter
-results_load("forested_logistic_res_set")
-results_load("forested_glmnet_res")
-forested_logistic_set_res <- forested_logistic_res_set
-forested_glmnet_set_res <- as_workflow_set(glmnet = forested_glmnet_res)
-
-all_sets <-
-  dplyr::bind_rows(
-    forested_fda_set_res,
-    forested_nb_set_res,
-    forested_knn_set_res,
-    forested_glmnet_set_res,
-    forested_logistic_set_res
-  )
-```
-
-```{r}
-#| label: cls-nonlinear-compare-bayes
-#| include: false
-#| cache: true
-set.seed(905)
-nlin_compare <- compare_models(all_sets, chains = 10, cores = 2, iter = 5000)
-nlin_compare
-
-nlin_best <- nlin_compare$model[is.na(nlin_compare$probability)]
-
-nlin_subset <-
-  nlin_compare |>
-  slice_min(median, by = c(class, engine)) |>
-  mutate(
-    model = as.character(model),
-    model = ifelse(
-      grepl("logistic_mle", model),
-      "Logistic (unpenalized)",
-      model
-    ),
-    model = ifelse(grepl("1L", model), "MLP (1 Layer)", model),
-    model = ifelse(grepl("2L", model), "MLP (2 Layers)", model),
-    model = gsub("glmnet", "Logistic (penalized)", model),
-    model = factor(model),
-    model = reorder(model, median)
-  )
+# Code in https://github.com/aml4td/forested_data/blob/main/R/compare-nonlinear.R
+results_load("forested_nonlinear_compare")
+nlin_best <- nonlinear_compare_res$model[which.min(nonlinear_compare_res$median)]
 ```
 
 While the `r nlin_best` model currently has the smallest Brier score, there is a cluster of models that have roughly the same Brier scores. This includes the logistic models from the previous chapter. Clearly, the naive Bayes model is not in the running for best model, not even through the lens of practical equivalence. 
@@ -1196,30 +1129,8 @@ While the `r nlin_best` model currently has the smallest Brier score, there is a
 #| fig-height: 3.5
 #| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in Brier scores of +/- 0.01 is practical."
 #| fig-alt: "Two-panel figure comparing forestation models. The left panel is a dot-and-whisker plot of Brier scores with 90% credible intervals for each model, ordered from best to worst. A cluster of models including logistic regression and MLP have similar low Brier scores, while naive Bayes performs notably worse. The right panel shows horizontal bars for the probability of practical equivalence to the best model."
-p_brier <-
-  nlin_subset |>
-  ggplot(aes(median, model)) +
-  geom_point() +
-  geom_errorbar(aes(xmin = lower, xmax = upper), width = 1 / 2) +
-  labs(y = NULL, x = "Brier Score") +
-  theme(
-    plot.margin = margin(t = 10, r = 2, b = 10, l = 10, unit = "pt")
-  )
 
-p_brier_diff <-
-  nlin_subset |>
-  ggplot(aes(pract_equiv, model)) +
-  geom_bar(stat = "identity", aes(fill = pract_equiv), show.legend = FALSE) +
-  labs(y = NULL, x = "Pr[Equiv]") +
-  scale_x_continuous(breaks = round((0:2) / 2, 2), limits = 0:1) +
-  scale_fill_viridis_c(direction = -1) +
-  theme(
-    axis.text.y = element_blank(),
-    axis.ticks.y = element_blank(),
-    plot.margin = margin(t = 10, r = 10, b = 10, l = 2, unit = "pt")
-  )
-
-p_brier + p_brier_diff + plot_layout(widths = c(4, 1))
+p_nonlinear_compare
 ```
 
 ## Chapter References {.unnumbered}
