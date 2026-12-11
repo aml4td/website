@@ -9,7 +9,7 @@ Release notes
 - [ ] review potential changes to contributing/preface pages. 
 - [ ] delete items in `_cache` and `_freeze` 
 - [ ] `q2 render`
-- [ ] `q2 preview --static`
+- [ ] serve `_book/` with a static server, e.g. `python3 -m http.server -d _book` (`q2 preview --static` does not run the R code)
 - [ ] review results
 - [ ] bump the version number in `DESCRIPTION`
 - [ ] `usethis::use_github_release()`

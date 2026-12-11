@@ -46,17 +46,34 @@ function Pandoc(doc)
       local el = inlines[i]
       local nxt = inlines[i + 1]
       local shown = nil
-      if el.t == "Str" then
-        shown = el.text:match("^\\[Hh]ref{(.*)}$")
+      if el.t == "Str" and el.text:find("\\[Hh]ref{") then
+        -- The first url is the one to use. Some entries nest `\href` commands.
+        shown = el.text:match("https?://[^}%s]+")
       end
-      if shown and nxt and nxt.t == "Span" then
+      if shown then
         if urls == nil then
           urls = read_urls(bib_paths(doc.meta))
         end
         local key = shown:gsub("\\", ""):lower()
-        out:insert(pandoc.Link(nxt.content, urls[key] or key))
+        local url = urls[key] or key
+        -- What is left of the text after the `\href{...}` commands.
+        local rest = el.text:gsub("\\[Hh]ref{[^}]*}", ""):gsub("^\\[Hh]ref{", ""):gsub("[{}]", "")
+        if rest == "" and nxt and nxt.t == "Span" then
+          out:insert(pandoc.Link(nxt.content, url))
+          i = i + 2
+        else
+          -- The title is not in its own span: link the rest of this run of text.
+          local text = pandoc.List()
+          if rest ~= "" then
+            text:insert(pandoc.Str(rest))
+          end
+          for k = i + 1, #inlines do
+            text:insert(inlines[k])
+          end
+          out:insert(pandoc.Link(text, url))
+          i = #inlines + 1
+        end
         changed = true
-        i = i + 2
       else
         out:insert(el)
         i = i + 1

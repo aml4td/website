@@ -11,7 +11,7 @@ sw_files <- list.files(
   full.names = TRUE
 )
 if (length(sw_files) > 0) {
-  file.copy(
+  copied <- file.copy(
     sw_files[1],
     file.path(out_dir, "shinylive-sw.js"),
     overwrite = TRUE
