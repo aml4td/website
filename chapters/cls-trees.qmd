@@ -10,6 +10,7 @@ knitr:
 #| label: cls-trees-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 source("../R/_themes.R")
 source("../R/_themes_ggplot.R")
 source("../R/_themes_gt.R")
@@ -48,10 +49,10 @@ source("../R/compare_models.R")
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
+results_load("forested_data")
 
 # fmt: skip
-forest_rows <- 
+forested_rows <- 
   c(653L, 2071L, 3719L, 3687L, 4175L, 2978L, 747L, 3709L, 3693L, 
     3086L, 652L, 200L)
 
@@ -59,7 +60,7 @@ counties <- c("stevens", "yakima", "okanogan")
 
 small_forest <-
   forested_train |>
-  slice(forest_rows) |>
+  slice(forested_rows) |>
   mutate(county = factor(as.character(county), levels = counties))
 
 r3 <- function(x) unname(round(x, 3))
@@ -100,7 +101,7 @@ ce_par <- -(pr_1 * log2(pr_1) + pr_2 * log2(pr_2))
 # ------------------------------------------------------------------------------
 # Load pre-split grids
 
-load("../RData/forested_split_examples.RData")
+results_load("forested_split_examples")
 split_best <-
   forested_split_examples |>
   slice_max(value, by = metric) |>
@@ -595,9 +596,15 @@ ui <- page_fillable(
 )
 
 server <- function(input, output) {
-  load(url(
-    "https://raw.githubusercontent.com/aml4td/website/main/RData/forested_split_examples.RData"
-  ))
+  # The file is xz-compressed, which load(url()) can't read.
+  rdata <- tempfile(fileext = ".RData")
+  download.file(
+    "https://raw.githubusercontent.com/aml4td/forested_data/main/results/forested_split_examples.RData",
+    rdata,
+    mode = "wb",
+    quiet = TRUE
+  )
+  load(rdata)
 
   output$scores <-
     renderPlot(
@@ -1401,6 +1408,14 @@ These models require minimal maintenance; they require almost no data preprocess
 The downside to these models is that their split selection is biased towards predictors with higher information content (i.e., many unique values). Despite this, CART is a staple of ML modeling. 
 
 ```{r}
+#| label: forest-cart-load
+#| include: false
+# Fit by R/model-cart.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_cart_res")
+```
+
+```{r}
 #| label: forest-cart
 #| include: false
 #| cache: true
@@ -1413,11 +1428,6 @@ cart_spec <-
   set_mode("classification")
 
 cart_wflow <- workflow(class ~ ., cart_spec)
-
-cart_param <-
-  cart_wflow |>
-  extract_parameter_set_dials() |>
-  update(tree_depth = tree_depth(c(1, 30)))
 
 cart_extract <- function(x) {
   require(tidymodels)
@@ -1451,32 +1461,25 @@ cart_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
-forest_cart_res <-
-  cart_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    param_info = cart_param,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = cart_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
+forested_cart_best <- select_best(forested_cart_res, metric = "brier_class")
 
-forest_cart_best <- select_best(forest_cart_res, metric = "brier_class")
-
-forest_cart_pred <-
-  forest_cart_res |>
-  collect_predictions(parameters = forest_cart_best) |>
+forested_cart_pred <-
+  forested_cart_res |>
+  collect_predictions(parameters = forested_cart_best) |>
   mutate(wflow_id = "CART") |>
   relocate(wflow_id)
 
-forest_cart_mtr_ex <-
-  forest_cart_pred |>
+forested_cart_mtr_ex <-
+  forested_cart_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-c5-load
+#| include: false
+# Fit by R/model-c5.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_c5_res")
 ```
 
 ```{r}
@@ -1525,104 +1528,50 @@ c5_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
+forested_c5_best <- select_best(forested_c5_res, metric = "brier_class")
 
-forest_c5_res <-
-  c5_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = c5_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
-forest_c5_best <- select_best(forest_c5_res, metric = "brier_class")
-
-forest_c5_pred <-
-  forest_c5_res |>
-  collect_predictions(parameters = forest_c5_best) |>
+forested_c5_pred <-
+  forested_c5_res |>
+  collect_predictions(parameters = forested_c5_best) |>
   mutate(wflow_id = "C5.0") |>
   relocate(wflow_id)
 
-forest_c5_mtr_ex <-
-  forest_c5_pred |>
+forested_c5_mtr_ex <-
+  forested_c5_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-c5rules-load
+#| include: false
+# Fit by R/model-c5rules.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_c5rules_res")
 ```
 
 ```{r}
 #| label: forest-c5rules
 #| include: false
 #| cache: true
-c5rules_spec <-
-  decision_tree(min_n = tune()) |>
-  set_engine("C5.0", CF = tune(), rules = TRUE) |>
-  set_mode("classification")
+forested_c5rules_best <- select_best(forested_c5rules_res, metric = "brier_class")
 
-c5rules_wflow <- workflow(class ~ ., c5rules_spec)
-
-c5rules_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  mold <- x$pre$mold
-  train_data <- dplyr::bind_cols(mold$outcomes, mold$predictors)
-  fit <- extract_fit_engine(x)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules(data = train_data) |>
-    dplyr::mutate(
-      terms = purrr::map_chr(rules, rlang::expr_deparse, width = 10^4),
-      terms = strsplit(terms, split = "&"),
-      num_terms = purrr::map_int(terms, length)
-    ) |>
-    dplyr::summarize(
-      `Mean Rule Size` = mean(num_terms),
-      `# Rules` = length(num_terms)
-    ) |>
-    tidyr::pivot_longer(
-      c(`Mean Rule Size`, `# Rules`),
-      names_to = ".metric",
-      values_to = ".estimate"
-    ) |>
-    dplyr::mutate(.estimator = "none")
-  dplyr::bind_rows(preds, rules)
-}
-
-forest_c5rules_res <-
-  c5rules_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = c5rules_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
-forest_c5rules_best <- select_best(forest_c5rules_res, metric = "brier_class")
-
-forest_c5rules_pred <-
-  forest_c5rules_res |>
-  collect_predictions(parameters = forest_c5rules_best) |>
+forested_c5rules_pred <-
+  forested_c5rules_res |>
+  collect_predictions(parameters = forested_c5rules_best) |>
   mutate(wflow_id = "C5.0 Rules") |>
   relocate(wflow_id)
 
-forest_c5rules_mtr_ex <-
-  forest_c5rules_pred |>
+forested_c5rules_mtr_ex <-
+  forested_c5rules_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-cit-load
+#| include: false
+# Fit by R/model-cit.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_cit_res")
 ```
 
 ```{r}
@@ -1648,14 +1597,6 @@ cit_rec <-
   step_other(county, threshold = 0.14)
 
 cit_wflow <- workflow(cit_rec, cit_spec)
-
-cit_param <-
-  cit_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    mincriterion = conditional_min_criterion(c(0.80, .99), trans = NULL),
-    testtype = conditional_test_type(c("Univariate", "Bonferroni"))
-  )
 
 cit_extract <- function(x) {
   require(tidymodels)
@@ -1691,33 +1632,26 @@ cit_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
+forested_cit_best <- select_best(forested_cit_res, metric = "brier_class")
 
-forest_cit_res <-
-  cit_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    param_info = cit_param,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = cit_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr
-  )
-
-forest_cit_best <- select_best(forest_cit_res, metric = "brier_class")
-
-forest_cit_pred <-
-  forest_cit_res |>
-  collect_predictions(parameters = forest_cit_best) |>
+forested_cit_pred <-
+  forested_cit_res |>
+  collect_predictions(parameters = forested_cit_best) |>
   mutate(wflow_id = "CIT") |>
   relocate(wflow_id)
 
-forest_cit_mtr_ex <-
-  forest_cit_pred |>
+forested_cit_mtr_ex <-
+  forested_cit_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
+```
+
+```{r}
+#| label: forest-oblique-tree-load
+#| include: false
+# Fit by R/model-obl.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_obl_res_set")
+forested_obl_set_res <- forested_obl_res_set
 ```
 
 ```{r}
@@ -1750,68 +1684,21 @@ obl_extract <- function(x) {
   dplyr::bind_rows(preds, rules)
 }
 
-obl_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf") |>
-  set_mode("classification")
-
-ridge_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 0)
-obl_ridge_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!ridge_ctrl) |>
-  set_mode("classification")
-
-glmn_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 1 / 2)
-obl_glmn_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!glmn_ctrl) |>
-  set_mode("classification")
-
-lasso_ctrl <- aorsf::orsf_control_classification(method = "net", net_mix = 1)
-obl_lasso_spec <-
-  rand_forest(min_n = tune(), mtry = 16, trees = 1) |>
-  set_engine("aorsf", control = !!lasso_ctrl) |>
-  set_mode("classification")
-
-forested_obl_set_res <-
-  workflow_set(
-    preproc = list(basic = class ~ .),
-    models = list(
-      Unpenalized = obl_spec,
-      Ridge = obl_ridge_spec,
-      glmnet = obl_glmn_spec,
-      Lasso = obl_lasso_spec
-    )
-  ) |>
-  workflow_map(
-    resamples = forested_rs,
-    grid = tibble(min_n = (1:50) * 2),
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = obl_extract,
-      pkgs = "lorax"
-    ),
-    metrics = cls_mtr,
-    verbose = TRUE,
-    seed = 1287
-  )
-
-forest_obl_res <- forested_obl_set_res |>
+forested_obl_res <- forested_obl_set_res |>
   extract_workflow_set_result("basic_Ridge")
 
-# forest_obl_best <- select_best(forest_obl_res, metric = "brier_class")
+# forested_obl_best <- select_best(forested_obl_res, metric = "brier_class")
 # override and use
-forest_obl_best <- tibble(min_n = 30L)
+forested_obl_best <- tibble(min_n = 30L)
 
-forest_obl_pred <-
-  forest_obl_res |>
-  collect_predictions(parameters = forest_obl_best) |>
+forested_obl_pred <-
+  forested_obl_res |>
+  collect_predictions(parameters = forested_obl_best) |>
   mutate(wflow_id = "Oblique (Ridge)") |>
   relocate(wflow_id)
 
-forest_obl_mtr_ex <-
-  forest_obl_pred |>
+forested_obl_mtr_ex <-
+  forested_obl_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
 ```
 
@@ -1820,12 +1707,12 @@ forest_obl_mtr_ex <-
 #| echo: false
 #| cache: true
 set.seed(4932)
-forest_cart_bt <-
-  forest_cart_res |>
+forested_cart_bt <-
+  forested_cart_res |>
   int_pctl(
     alpha = 0.1,
     metrics = cls_mtr,
-    parameters = forest_cart_best,
+    parameters = forested_cart_best,
     times = 5000,
     keep_replicates = TRUE
   ) |>
@@ -1836,12 +1723,12 @@ forest_cart_bt <-
   select(Model, .metric, estimate)
 
 set.seed(4932)
-forest_c5_bt <-
-  forest_c5_res |>
+forested_c5_bt <-
+  forested_c5_res |>
   int_pctl(
     alpha = 0.1,
     metrics = cls_mtr,
-    parameters = forest_c5_best,
+    parameters = forested_c5_best,
     times = 5000,
     keep_replicates = TRUE
   ) |>
@@ -1852,12 +1739,12 @@ forest_c5_bt <-
   select(Model, .metric, estimate)
 
 set.seed(4932)
-forest_cit_bt <-
-  forest_cit_res |>
+forested_cit_bt <-
+  forested_cit_res |>
   int_pctl(
     alpha = 0.1,
     metrics = cls_mtr,
-    parameters = forest_cit_best,
+    parameters = forested_cit_best,
     times = 5000,
     keep_replicates = TRUE
   ) |>
@@ -1868,12 +1755,12 @@ forest_cit_bt <-
   select(Model, .metric, estimate)
 
 set.seed(4932)
-forest_obl_bt <-
-  forest_obl_res |>
+forested_obl_bt <-
+  forested_obl_res |>
   int_pctl(
     alpha = 0.1,
     metrics = cls_mtr,
-    parameters = forest_obl_best,
+    parameters = forested_obl_best,
     times = 5000,
     keep_replicates = TRUE
   ) |>
@@ -1885,12 +1772,12 @@ forest_obl_bt <-
 
 
 set.seed(4932)
-forest_c5rules_bt <-
-  forest_c5rules_res |>
+forested_c5rules_bt <-
+  forested_c5rules_res |>
   int_pctl(
     alpha = 0.1,
     metrics = cls_mtr,
-    parameters = forest_c5rules_best,
+    parameters = forested_c5rules_best,
     times = 5000,
     keep_replicates = TRUE
   ) |>
@@ -1901,11 +1788,11 @@ forest_c5rules_bt <-
   select(Model, .metric, estimate)
 
 tree_bt <- bind_rows(
-  forest_cart_bt,
-  forest_c5_bt,
-  forest_cit_bt,
-  forest_obl_bt,
-  forest_c5rules_bt
+  forested_cart_bt,
+  forested_c5_bt,
+  forested_cit_bt,
+  forested_obl_bt,
+  forested_c5rules_bt
 )
 
 tree_bt_stats <-
@@ -1929,9 +1816,9 @@ tree_bt_stats <-
 ```{r}
 #| label: forested-cart-stats
 #| include: false
-forest_cart_mtr <- collect_metrics(forest_cart_res)
-forest_cart_rng <-
-  forest_cart_mtr |>
+forested_cart_mtr <- collect_metrics(forested_cart_res)
+forested_cart_rng <-
+  forested_cart_mtr |>
   dplyr::select(cost_complexity, tree_depth, min_n) |>
   map(range)
 
@@ -1939,7 +1826,7 @@ forest_cart_rng <-
 # assessment of the variable importance
 cart_alt <-
   cart_spec |>
-  finalize_model(forest_cart_best) |>
+  finalize_model(forested_cart_best) |>
   set_engine("rpart", maxcompete = 0, maxsurrogate = 0)
 
 cart_fit <-
@@ -1960,11 +1847,11 @@ cart_fit_vars_num <- nrow(cart_fit_vars)
 cart_fit_var_list <- cli::format_inline("{cart_fit_vars$text}")
 ```
 
-To demonstrate with the forestation data, a CART model was tuned over cost-complexity (10<sup>`r log10(forest_cart_rng[[1]][1])`</sup> to 10<sup>`r log10(forest_cart_rng[[1]][2])`</sup>), the tree-depth (`r forest_cart_rng[[2]][1]` to `r forest_cart_rng[[2]][2]`), and $n_{min}$  (`r forest_cart_rng[[3]][1]` to `r forest_cart_rng[[3]][2]`) using a space-filling design with 25 candidates. @fig-forest-cart shows the results
+To demonstrate with the forestation data, a CART model was tuned over cost-complexity (10<sup>`r log10(forested_cart_rng[[1]][1])`</sup> to 10<sup>`r log10(forested_cart_rng[[1]][2])`</sup>), the tree-depth (`r forested_cart_rng[[2]][1]` to `r forested_cart_rng[[2]][2]`), and $n_{min}$  (`r forested_cart_rng[[3]][1]` to `r forested_cart_rng[[3]][2]`) using a space-filling design with 25 candidates. @fig-forested-cart shows the results
 based on minimizing the Brier score. The figure also computes several different aspects of the fitted trees: the number of terminal nodes, how many predictors  (out of `r ncol(forested_train) - 1`) were used in a split, and the average number of predictors in the rules. Like the Brier score values, the points in the visualization are averages of the trees fitted within each fold.
 
 ```{r}
-#| label: fig-forest-cart
+#| label: fig-forested-cart
 #| echo: false
 #| out-width: 100%
 #| fig-width: 9
@@ -1980,7 +1867,7 @@ cart_lvls <- c(
   "# Terminal Nodes"
 )
 
-forest_cart_res |>
+forested_cart_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -1989,13 +1876,13 @@ forest_cart_res |>
   ) |>
   rename(parameter = .metric) |>
   full_join(
-    forest_cart_res |>
+    forested_cart_res |>
       collect_metrics(type = "wide") |>
       select(.config, brier_class, roc_auc),
     by = ".config"
   ) |>
   bind_rows(
-    forest_cart_res |>
+    forested_cart_res |>
       collect_metrics(type = "wide") |>
       mutate(
         cost_complexity = log10(cost_complexity)
@@ -2022,7 +1909,7 @@ We can see that the cost-complexity parameter does influence performance, but th
 
 The three panels on the right measure the tree's complexity. We see a clear quadratic trend in the mean rule size and the number of terminal nodes. This indicates that the trees can under- and over-fit across these values. Tuning parameter combinations that produce around 25 to 60 terminal nodes have the best Brier scores. We can also see from the panel measuring how many "active predictors" are in the tree (i.e., used in at least one split) that models that used the entire feature set did poorly. However, they can also perform poorly if fewer than 11(ish) predictors are used by the tree. These values are also related to the model's complexity.
 
-The numerically best tree used a cost-complexity value of 10<sup>`r round(log10(forest_cart_best$cost_complexity), 2)`</sup>, a depth of `r forest_cart_best$tree_depth`, and $n_{min}$ = `r forest_cart_best$min_n` training set samples. The model's resampled performance statistics are shown in @tbl-tree-statistics.
+The numerically best tree used a cost-complexity value of 10<sup>`r round(log10(forested_cart_best$cost_complexity), 2)`</sup>, a depth of `r forested_cart_best$tree_depth`, and $n_{min}$ = `r forested_cart_best$min_n` training set samples. The model's resampled performance statistics are shown in @tbl-tree-statistics.
 
 ::: columns
 ::::: {.column width="10%"}
@@ -2086,10 +1973,10 @@ Performance statistics for the best candidates of each tree model. The limits ar
 
 When trained on the entire data set with the optimal parameters, the tree had `r cart_fit_stat$.estimate[cart_fit_stat$.metric == "# Terminal Nodes"]` terminal nodes. Of the `r ncol(forested_train) - 1` predictors, `r cart_fit_stat$.estimate[cart_fit_stat$.metric == "# Active Predictors"]` were actually used in the model: `r cart_fit_var_list`. Across the different paths to the terminal nodes, the average number of predictors used in the rules was `r round(cart_fit_stat$.estimate[cart_fit_stat$.metric == "Mean Rule Size"], 2)`. 
 
-@fig-forest-cart-diag visualizes a few aspects of the model. While we know the resampled estimates of the Brier score and area under the ROC curve, panels (a) and (b) visualize the calibration and ROC curves, respectively. Both appear acceptable.
+@fig-forested-cart-diag visualizes a few aspects of the model. While we know the resampled estimates of the Brier score and area under the ROC curve, panels (a) and (b) visualize the calibration and ROC curves, respectively. Both appear acceptable.
 
 ```{r}
-#| label: fig-forest-cart-diag
+#| label: fig-forested-cart-diag
 #| dev: "ragg_png"
 #| echo: false
 #| out-width: 70%
@@ -2097,16 +1984,16 @@ When trained on the entire data set with the optimal parameters, the tree had `r
 #| fig-height: 6
 #| fig-cap: "Aspects of the final CART model: (a) calibration assessment, (b) the ROC curve, and (c) variable importance scores. The first two plots are created from the pooled out-of-sample predictions."
 #| fig-alt: "Three-panel diagnostic figure for the final CART model. Panel (a) shows a calibration curve that follows the diagonal reasonably well. Panel (b) shows an ROC curve that rises steeply and hugs the upper-left corner, indicating good discrimination. Panel (c) is a horizontal bar chart of variable importance scores, showing which predictors were most influential in the tree."
-forest_cart_cal <-
-  forest_cart_pred |>
+forested_cart_cal <-
+  forested_cart_pred |>
   cal_plot_windowed(class, .pred_Yes, window_size = 0.2, step_size = 0.025) +
   labs(title = "(a)")
-forest_cart_roc <-
-  forest_cart_pred |>
+forested_cart_roc <-
+  forested_cart_pred |>
   roc_curve(class, .pred_Yes) |>
   autoplot() +
   labs(title = "(b)")
-forest_cart_vip <-
+forested_cart_vip <-
   cart_fit |>
   extract_fit_engine() |>
   var_imp() |>
@@ -2120,16 +2007,16 @@ forest_cart_vip <-
   ) |>
   arrange(desc(estimate))
 
-forest_cart_vip_plot <-
-  forest_cart_vip |>
+forested_cart_vip_plot <-
+  forested_cart_vip |>
   ggplot(aes(estimate, text)) +
   geom_bar(stat = "identity") +
   labs(x = "Importance", y = NULL, title = "(c)")
 
-(forest_cart_cal + forest_cart_roc) / forest_cart_vip_plot
+(forested_cart_cal + forested_cart_roc) / forested_cart_vip_plot
 ```
 
-Panel (c) shows the variable importance scores for the model. As CART splits the data to reduce impurity, it tracks the improvement in the Gini statistic for each predictor. This plot shows the cumulative effect of each predictor on the model^[These computations should not include the effect of surrogate splits.]. The two predictors with the largest contributions are: `r cli::format_inline("{forest_cart_vip$text[1:2]}")`. Almost half of the predictors had little to no effect on the model. 
+Panel (c) shows the variable importance scores for the model. As CART splits the data to reduce impurity, it tracks the improvement in the Gini statistic for each predictor. This plot shows the cumulative effect of each predictor on the model^[These computations should not include the effect of surrogate splits.]. The two predictors with the largest contributions are: `r cli::format_inline("{forested_cart_vip$text[1:2]}")`. Almost half of the predictors had little to no effect on the model. 
 
 `r r_comp("cls-trees.html#sec-cls-cart")`
 
@@ -2162,24 +2049,24 @@ Common tuning parameters are:
 ```{r}
 #| label: forested-c5-stats
 #| include: false
-forest_c5_mtr <- collect_metrics(forest_c5_res)
-forest_c5_rng <-
-  forest_c5_mtr |>
+forested_c5_mtr <- collect_metrics(forested_c5_res)
+forested_c5_rng <-
+  forested_c5_mtr |>
   dplyr::select(CF, min_n) |>
   map(range)
 
 c5_fit <-
   c5_wflow |>
-  finalize_workflow(forest_c5_best) |>
+  finalize_workflow(forested_c5_best) |>
   fit(forested_train)
 
 c5_fit_stat <- c5_fit |> c5_extract()
 ```
 
-Of these two, $n_{min}$ tends to have the larger effect. To demonstrate, C5.0 was tuned on the example data using 25 candidates for $n_{min}$ ranging from `r forest_c5_rng[[2]][1]` to `r forest_c5_rng[[2]][2]` and confidence factors from `r round(forest_c5_rng[[1]][1], 3)` to  `r round(forest_c5_rng[[1]][2], 3)`. @fig-forest-c5 shows a plot of the results that is similar to the CART analysis.
+Of these two, $n_{min}$ tends to have the larger effect. To demonstrate, C5.0 was tuned on the example data using 25 candidates for $n_{min}$ ranging from `r forested_c5_rng[[2]][1]` to `r forested_c5_rng[[2]][2]` and confidence factors from `r round(forested_c5_rng[[1]][1], 3)` to  `r round(forested_c5_rng[[1]][2], 3)`. @fig-forested-c5 shows a plot of the results that is similar to the CART analysis.
 
 ```{r}
-#| label: fig-forest-c5
+#| label: fig-forested-c5
 #| echo: false
 #| out-width: 100%
 #| fig-width: 9
@@ -2194,7 +2081,7 @@ c5_lvls <- c(
   "# Terminal Nodes"
 )
 
-forest_c5_res |>
+forested_c5_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -2203,13 +2090,13 @@ forest_c5_res |>
   ) |>
   rename(parameter = .metric) |>
   full_join(
-    forest_c5_res |>
+    forested_c5_res |>
       collect_metrics(type = "wide") |>
       select(.config, brier_class, roc_auc),
     by = ".config"
   ) |>
   bind_rows(
-    forest_c5_res |>
+    forested_c5_res |>
       collect_metrics(type = "wide") |>
       mutate(
         CF = log10(CF)
@@ -2231,7 +2118,7 @@ forest_c5_res |>
   labs(y = "Brier Score", x = NULL)
 ```
 
-In this case, there is a definitive trend between $n_{min}$ and the Brier score. These data preferred small values of $n_{min}$, which makes as many splits as possible by lowering the threshold for how many training set samples are required to keep splitting the data. The confidence factor had almost no effect on the results. The other panels in the plot indicate that the data preferred to use as many predictors as possible, but still used fewer than the CART tree. Also, the number of predictors in the rule was associated with small Brier scores, as was a larger number of terminal nodes. However, the number of terminal nodes produced by C5.0 was much smaller than CART. The final model was fit using a threshold of $n_{min}$ = `r forest_c5_best$min_n` samples to continue splitting. The resampled performance of this configuration is shown in @tbl-tree-statistics and is very similar to CART. 
+In this case, there is a definitive trend between $n_{min}$ and the Brier score. These data preferred small values of $n_{min}$, which makes as many splits as possible by lowering the threshold for how many training set samples are required to keep splitting the data. The confidence factor had almost no effect on the results. The other panels in the plot indicate that the data preferred to use as many predictors as possible, but still used fewer than the CART tree. Also, the number of predictors in the rule was associated with small Brier scores, as was a larger number of terminal nodes. However, the number of terminal nodes produced by C5.0 was much smaller than CART. The final model was fit using a threshold of $n_{min}$ = `r forested_c5_best$min_n` samples to continue splitting. The resampled performance of this configuration is shown in @tbl-tree-statistics and is very similar to CART. 
 
 `r r_comp("cls-trees.html#sec-cls-c50")`
 
@@ -2400,16 +2287,16 @@ The primary benefit of using this framework for data splitting is that the predi
 ```{r}
 #| label: forested-cit-stats
 #| include: false
-forest_cit_mtr <- collect_metrics(forest_cit_res)
-forest_cit_rng <-
-  forest_cit_mtr |>
+forested_cit_mtr <- collect_metrics(forested_cit_res)
+forested_cit_rng <-
+  forested_cit_mtr |>
   dplyr::select(min_n, tree_depth, mincriterion) |>
   mutate(mincriterion = 1 - mincriterion) |>
   map(range)
 
 cit_fit <-
   cit_wflow |>
-  finalize_workflow(forest_cit_best) |>
+  finalize_workflow(forested_cit_best) |>
   fit(forested_train)
 
 cit_fit_stat <- cit_fit |> cit_extract()
@@ -2417,17 +2304,17 @@ cit_fit_stat <- cit_fit |> cit_extract()
 
 Using the forestation data, conditional inference trees were tuned over the following parameters:
 
-- Minimum node size ($n_{min}$): `r forest_cit_rng$min_n[1]` to `r forest_cit_rng$min_n[2]`.
-- Tree depth: `r forest_cit_rng$tree_depth[1]` to `r forest_cit_rng$tree_depth[2]`.
-- P-value threshold to continue splitting: `r forest_cit_rng$mincriterion[1]` to `r forest_cit_rng$mincriterion[2]`.
+- Minimum node size ($n_{min}$): `r forested_cit_rng$min_n[1]` to `r forested_cit_rng$min_n[2]`.
+- Tree depth: `r forested_cit_rng$tree_depth[1]` to `r forested_cit_rng$tree_depth[2]`.
+- P-value threshold to continue splitting: `r forested_cit_rng$mincriterion[1]` to `r forested_cit_rng$mincriterion[2]`.
 - Bonferroni p-value correction:  enabled or disabled.
 
 The primary implementation is constrained to using qualitative predictors with fewer than 31 possible values. For the county predictor, we used an "othering" approach that limits the number of counties to fit this constraint. That process was not tuned, but resampled along with the rest of the tuning parameters.
 
-Performance statistics for 25 candidate parameters are shown in @fig-forest-cit. For this model, the tree depth is the strongest tuning parameter for these data. The p-value correction and $n_{min}$ do not seem to make a significant difference to the results. The choice of whether or not to correct the p-values ostensibly does not affect the Brier score in a meaningful way. However, using the correction definitely helps prevent overfitting by reducing the number of predictors and terminal nodes. When the correction is not used, we see a trend of poor performance begin as the model becomes excessively complex.
+Performance statistics for 25 candidate parameters are shown in @fig-forested-cit. For this model, the tree depth is the strongest tuning parameter for these data. The p-value correction and $n_{min}$ do not seem to make a significant difference to the results. The choice of whether or not to correct the p-values ostensibly does not affect the Brier score in a meaningful way. However, using the correction definitely helps prevent overfitting by reducing the number of predictors and terminal nodes. When the correction is not used, we see a trend of poor performance begin as the model becomes excessively complex.
 
 ```{r}
-#| label: fig-forest-cit
+#| label: fig-forested-cit
 #| echo: false
 #| out-width: 100%
 #| fig-width: 9
@@ -2443,7 +2330,7 @@ cit_lvls <- c(
   "# Terminal Nodes"
 )
 
-forest_cit_res |>
+forested_cit_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -2452,13 +2339,13 @@ forest_cit_res |>
   ) |>
   rename(parameter = .metric) |>
   full_join(
-    forest_cit_res |>
+    forested_cit_res |>
       collect_metrics(type = "wide") |>
       select(.config, testtype, brier_class, roc_auc),
     by = ".config"
   ) |>
   bind_rows(
-    forest_cit_res |>
+    forested_cit_res |>
       collect_metrics(type = "wide") |>
       rename(
         `Tree Depth` = tree_depth,
@@ -2560,28 +2447,28 @@ Also, recall that logistic regression models are specific to classes with two po
 
 To demonstrate using the forestation data, the model was tuned over $n_{min}$ and also by the logistic regression method. A regular grid was used, combining 50 values of $n_{min}$ with four model configurations: standard logistic regression and glmnet models with $\alpha \in \{0.0, 0.5, 1.0\}$^[Recall that the $\alpha$ values of 0.0, 0.5, and 1.0 correspond to the ridge regression, glmnet, and LASSO models].  
 
-@fig-forest-oblique-tree shows the results. First, none of the logistic models preferred small values of $n_{min}$; values of at least 25 showed good (and stable) performance. The unpenalized model worked well, but the logistic regression using the ridge penalty showed the best results. The models with mixtures of $\alpha \in \{0.5, 1.0\}$ did not perform as well, especially with smaller values of $n_{min}$. The right-hand panel shows the relationship between the Brier scores and the number of terminal nodes. Fewer are better for this model and these data. We can see that the Brier scores rapidly inflate when there are more than 50 terminal nodes in the tree. 
+@fig-forested-oblique-tree shows the results. First, none of the logistic models preferred small values of $n_{min}$; values of at least 25 showed good (and stable) performance. The unpenalized model worked well, but the logistic regression using the ridge penalty showed the best results. The models with mixtures of $\alpha \in \{0.5, 1.0\}$ did not perform as well, especially with smaller values of $n_{min}$. The right-hand panel shows the relationship between the Brier scores and the number of terminal nodes. Fewer are better for this model and these data. We can see that the Brier scores rapidly inflate when there are more than 50 terminal nodes in the tree. 
 
 ```{r}
 #| label: forested-obl-stats
 #| include: false
-forest_obl_mtr <- collect_metrics(forest_obl_res)
-forest_obl_rng <-
-  forest_obl_mtr |>
+forested_obl_mtr <- collect_metrics(forested_obl_res)
+forested_obl_rng <-
+  forested_obl_mtr |>
   dplyr::select(min_n) |>
   map(range)
 
 obl_fit <-
   forested_obl_set_res |>
   extract_workflow("basic_Ridge") |>
-  finalize_workflow(forest_obl_best) |>
+  finalize_workflow(forested_obl_best) |>
   fit(forested_train)
 
 obl_fit_stat <- obl_fit |> obl_extract()
 ```
 
 ```{r}
-#| label: fig-forest-oblique-tree
+#| label: fig-forested-oblique-tree
 #| echo: false
 #| warning: false
 #| out-width: 70%
@@ -2636,7 +2523,7 @@ forested_obl_set_res |>
   scale_color_brewer(palette = "Set2")
 ```
 
-The performance metrics for the tree using $n_{min}$ = `r forest_obl_best$min_n` samples and the ridge penalty are shown in @tbl-tree-statistics; the Brier and ROC metric values are slightly worse than the trees using rectangular splits.
+The performance metrics for the tree using $n_{min}$ = `r forested_obl_best$min_n` samples and the ridge penalty are shown in @tbl-tree-statistics; the Brier and ROC metric values are slightly worse than the trees using rectangular splits.
 
 We'll discuss ensembles of oblique trees in the next chapter. 
 
@@ -2737,10 +2624,10 @@ What occurs when no rules are active? In this case, the model locates training s
 
 The model also intrinsically handles missing values. When evaluating whether a rule applies to a sample with missing values, C5.0Rules treats the rule as partially satisfied, with the degree of satisfaction determined by the distribution of non-missing values in the training data. This partial satisfaction contributes to the computation of $\widehat{\pi}$. During prediction, multiple rules may be partially satisfied due to missing values. C5.0Rules aggregates the $\widehat{\pi}$ from all relevant rules to make the final prediction, similar to the weighted voting approach used in C5.0 trees. This approach allows rule-based models to handle missing values without requiring explicit imputation, maintaining the flexibility and robustness of the original tree model.
 
-@fig-forest-c5rules shows the results of tuning the C5.0Rules model on the forestation data using the same approach as the C5.0 tree optimization. The results are very similar; more rules reduce the Brier score, and the confidence factor has little effect on performance. Unfortunately, $n_{min}$ cannot be any lower, so the best candidate is at the model's maximum complexity. 
+@fig-forested-c5rules shows the results of tuning the C5.0Rules model on the forestation data using the same approach as the C5.0 tree optimization. The results are very similar; more rules reduce the Brier score, and the confidence factor has little effect on performance. Unfortunately, $n_{min}$ cannot be any lower, so the best candidate is at the model's maximum complexity. 
 
 ```{r}
-#| label: fig-forest-c5rules
+#| label: fig-forested-c5rules
 #| echo: false
 #| out-width: 100%
 #| fig-width: 9
@@ -2755,7 +2642,7 @@ c5rules_lvls <- c(
   "Mean Rule Size"
 )
 
-forest_c5rules_res |>
+forested_c5rules_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -2764,13 +2651,13 @@ forest_c5rules_res |>
   ) |>
   rename(parameter = .metric) |>
   full_join(
-    forest_c5rules_res |>
+    forested_c5rules_res |>
       collect_metrics(type = "wide") |>
       select(.config, brier_class, roc_auc),
     by = ".config"
   ) |>
   bind_rows(
-    forest_c5rules_res |>
+    forested_c5rules_res |>
       collect_metrics(type = "wide") |>
       mutate(
         CF = log10(CF)
@@ -2811,105 +2698,15 @@ This is a significant disadvantage for trees, but, as we'll see in the next chap
 ```{r}
 #| label: cls-tree-compare
 #| include: false
-
-load("../RData/forest_linear_res.RData")
-load("../RData/forest_logistic_set_res.RData")
-load("../RData/forest_glmnet_set_res.RData")
-load("../RData/forest_svm_linear_set_res.RData")
-
-load("../RData/forest_fda_set_res.RData")
-load("../RData/forest_nb_set_res.RData")
-load("../RData/forest_knn_set_res.RData")
-load("../RData/forest_svm_set_res.RData")
-
-load("../RData/forest_mlp_set_res.Rdata")
-load("../RData/forest_autoint_set_res.Rdata")
-load("../RData/forest_saint_set_res.Rdata")
-load("../RData/forest_tabpfn_set_res.Rdata")
-load("../RData/forest_tabicl_set_res.Rdata")
-
-forest_cart_set_res <-
-  as_workflow_set(
-    CART = forest_cart_res |> butcher::butcher()
-  )
-
-forest_c5_set_res <-
-  as_workflow_set(
-    C5.0 = forest_c5_res |> butcher::butcher()
-  )
-
-forest_cit_set_res <-
-  as_workflow_set(
-    "CIT" = forest_cit_res |> butcher::butcher()
-  )
-
-forest_c5rules_set_res <-
-  as_workflow_set(
-    "C5.0 Rules" = forest_c5rules_res |> butcher::butcher()
-  )
-  
-all_sets <-
-  dplyr::bind_rows(
-    forest_fda_set_res,
-    forest_svm_linear_set_res,
-    forest_svm_set_res,
-    forest_nb_set_res,
-    forest_knn_set_res,
-    forest_glmnet_set_res,
-    forest_logistic_set_res,
-    forest_mlp_set_res,
-    forest_tabpfn_set_res,
-    forest_tabicl_set_res,
-    forest_autoint_set_res,
-    forest_saint_set_res,
-    forested_obl_set_res,
-    forest_cart_set_res,
-    forest_c5_set_res,
-    forest_c5rules_set_res,
-    forest_cit_set_res
-  )
+# Code in https://github.com/aml4td/forested_data/blob/main/R/compare-trees.R
+results_load("forested_trees_compare")
+tree_best <- tree_compare_res$model[which.min(tree_compare_res$median)]
+tree_best_brier <- 
+  tree_compare_res$median[which.min(tree_compare_res$median)] |> 
+  signif(3)
 ```
 
-```{r}
-#| label: cls-tree-compare-bayes
-#| include: false
-#| cache: false
-set.seed(905)
-tree_compare <- compare_models(all_sets, chains = 10, cores = 10, iter = 5000)
-tree_compare
-
-tree_best <- tree_compare$model[is.na(tree_compare$probability)]
-
-tree_subset <-
-  tree_compare |>
-  slice_min(median, by = c(class, engine)) |>
-  mutate(
-    model = as.character(model),
-    model = ifelse(grepl("basic_", model), "Oblique Tree", model),
-    model = ifelse(
-      grepl("logistic_mle", model),
-      "Logistic (unpenalized)",
-      model
-    ),
-    model = ifelse(
-      grepl("_SVM (linear)", model, fixed = TRUE),
-      "SVM (linear)",
-      model
-    ),
-    model = ifelse(grepl("1L", model), "MLP (1 Layer)", model),
-    model = ifelse(grepl("2L", model), "MLP (2 Layers)", model),
-    model = gsub("glmnet", "Logistic (penalized)", model),
-    model = ifelse(grepl("basic_", model), "Oblique Tree", model),
-    model = ifelse(grepl("tab_pfn", model), "TabPFN", model),
-    model = ifelse(grepl("autoint", model), "AutoInt", model),
-    model = factor(model),
-    model = reorder(model, median)
-  )
-
-tree_best_brier <- round(tree_subset$median[tree_subset$model == tree_best], 3)
-```
-
-How well do these models perform relative to previously discussed techniques?  @fig-cls-tree-compare visualizes the Brier score results across models. The Bayesian methods in @sec-compare-resample-bayes were used to estimate the probability distributions for each of the best candidates for each model. The intervals show the 0.05, 0.50, and 0.95 quantiles. Currently, the `r tree_best` model has the smallest Brier score with a Bayesian point estimate of `r `tree_best_brier`.
+How well do these models perform relative to previously discussed techniques?  @fig-cls-tree-compare visualizes the Brier score results across models. The Bayesian methods in @sec-compare-resample-bayes were used to estimate the probability distributions for each of the best candidates for each model. The intervals show the 0.05, 0.50, and 0.95 quantiles. Currently, the `r tree_best` model has the smallest Brier score with a Bayesian point estimate of `r  tree_best_brier`.
 
 ```{r}
 #| label: fig-cls-tree-compare
@@ -2920,30 +2717,8 @@ How well do these models perform relative to previously discussed techniques?  @
 #| fig-height: 3.5
 #| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in Brier scores of +/- 0.01 is practical."
 #| fig-alt: "Two-panel figure comparing all forestation models discussed so far. The left panel is a dot-and-whisker plot of Brier scores with 90% credible intervals, ordered from best to worst. Tree-based models cluster at higher Brier scores than the leading models. The right panel shows horizontal bars for the probability of practical equivalence, indicating that single tree models have virtually no chance of matching the currently best-performing models."
-p_brier <-
-  tree_subset |>
-  ggplot(aes(median, model)) +
-  geom_point() +
-  geom_errorbar(aes(xmin = lower, xmax = upper), width = 1 / 2) +
-  labs(y = NULL, x = "Brier Score") +
-  theme(
-    plot.margin = margin(t = 10, r = 2, b = 10, l = 10, unit = "pt")
-  )
-
-p_brier_diff <-
-  tree_subset |>
-  ggplot(aes(pract_equiv, model)) +
-  geom_bar(stat = "identity", aes(fill = pract_equiv), show.legend = FALSE) +
-  labs(y = NULL, x = "Pr[Equiv]") +
-  scale_x_continuous(breaks = round((0:2) / 2, 2), limits = 0:1) +
-  scale_fill_viridis_c(direction = -1) +
-  theme(
-    axis.text.y = element_blank(),
-    axis.ticks.y = element_blank(),
-    plot.margin = margin(t = 10, r = 10, b = 10, l = 2, unit = "pt")
-  )
-
-p_brier + p_brier_diff + plot_layout(widths = c(4, 1))
+#| 
+p_tree_compare
 ```
 
 The results show that, so far, the tree-based models discussed have mediocre results; they are not the worst, but they are not competitive with some of the previous models. The figure shows that they have virtually no chance of being practically equivalent to the higher performing model. That isn't much of a surprise. _Single_ tree-based models are not known for their outstanding effectiveness. 
@@ -2953,14 +2728,3 @@ It's also important to realize that the differences in the Brier scores and ROC 
 While the results for these models might be disappointing, their value lies in the next chapter where _ensembles_ of these models are described. These are some of the most effective tools for tabular data. 
 
 ## Chapter References {.unnumbered}
-
-```{r}
-#| label: cls-trees-results
-#| include: false
-
-save_obj(forest_cart_set_res)
-save_obj(forest_c5_set_res)
-save_obj(forest_cit_set_res)
-save_obj(forested_obl_set_res)
-save_obj(forest_c5rules_set_res)
-```

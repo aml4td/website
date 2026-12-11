@@ -10,6 +10,7 @@ knitr:
 #| label: cls-linear-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 source("../R/_themes_ggplot.R")
 
 # ------------------------------------------------------------------------------
@@ -40,9 +41,9 @@ daemons(parallel::detectCores())
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
+results_load("forested_data")
 load("../RData/logistic_bayes.RData")
-load("../RData/forested_interactions.RData")
+results_load("forested_interactions")
 ```
 
 ```{r}
@@ -276,10 +277,10 @@ Histograms and statistical summaries of the numeric predictors in the Washington
 
 Recall that @fig-corr-plot previously described the correlation structure of these predictors. There were several clusters of predictors with strong magnitudes of correlation. This implies that there is some redundancy of information in these features. However, machine learning is often "a game of inches," where even redundant predictors can contribute incremental improvements in performance. In any case, the analyses in this chapter will be profoundly affected by this characteristic; it will be investigated in more detail below. 
 
-Individually, how does each of these features appear to relate to the outcome? To assess this, we binned each numeric predictor into roughly 20 groups based on percentiles and used these groups (each containing about `r floor(mean(percentiles$total))` locations) to compute the rate of forestation and 90% confidence intervals^[Binning is used here as a visualization tool; we re-emphasize that converting numeric predictors into categorical features is problematic.]. As an exploratory tool, we can use these binned versions of the data to see potential relationships with the outcome. @fig-forest-percentiles shows the profiles. Note that there is enough data in each bin to make the confidence intervals very close to the estimated rates. 
+Individually, how does each of these features appear to relate to the outcome? To assess this, we binned each numeric predictor into roughly 20 groups based on percentiles and used these groups (each containing about `r floor(mean(percentiles$total))` locations) to compute the rate of forestation and 90% confidence intervals^[Binning is used here as a visualization tool; we re-emphasize that converting numeric predictors into categorical features is problematic.]. As an exploratory tool, we can use these binned versions of the data to see potential relationships with the outcome. @fig-forested-percentiles shows the profiles. Note that there is enough data in each bin to make the confidence intervals very close to the estimated rates. 
 
 ```{r}
-#| label: fig-forest-percentiles
+#| label: fig-forested-percentiles
 #| echo: false
 #| out-width: 80%
 #| fig-width: 8
@@ -407,7 +408,7 @@ $$
 \boldsymbol{x}_i'\boldsymbol{\beta} = `r linear_long_coef[1]`  `r linear_long_coef[2]`\: longitude_i
 $$ {#eq-longitude-logistic}
 
-@fig-longitude shows this pattern using the longitude predictor in the forestation data in green. The data points shown are the binned data from @fig-forest-percentiles; the model is actually fit on the individual locations in the training set (i.e., the binned version of the data were not used for training). 
+@fig-longitude shows this pattern using the longitude predictor in the forestation data in green. The data points shown are the binned data from @fig-forested-percentiles; the model is actually fit on the individual locations in the training set (i.e., the binned version of the data were not used for training). 
 
 Why does the rate swing up and down? Looking back at @fig-forested, we see that most of the initial western portion of the state is forested. However, Seattle is adjacent to the water of Puget Sound; this accounts for the area of nonforested locations around longitudes of about -122.3°. Further east of Seattle is mostly forested.  East of this lies a large swath of unforested land (especially in the mid to south east). This is reflected in the drop in the rates from about -120° to -118.5°. In the easternmost section of the state, there is a region of forested land to the north, accounting for the rate increase at the right-hand side of @fig-longitude.  
 
@@ -487,7 +488,7 @@ ui <- page_fillable(
 
 server <- function(input, output) {
   load(url(
-    "https://raw.githubusercontent.com/aml4td/website/main/RData/forested_data.RData"
+    "https://raw.githubusercontent.com/aml4td/forested_data/main/processed-data/forested_data.RData"
   ))
 
   lng_bin <-
@@ -607,7 +608,7 @@ app
 
 :::::
 
-An example of a logistic regression model with a single predictor (longitude). The binned data points are the same as those shown in @fig-forest-percentiles and are for visualization purposes only; the models are trained on the individual rows in the training set. 
+An example of a logistic regression model with a single predictor (longitude). The binned data points are the same as those shown in @fig-forested-percentiles and are for visualization purposes only; the models are trained on the individual rows in the training set. 
 
 :::
 
@@ -651,17 +652,17 @@ transformed_rec <-
   step_dummy(county) |>
   step_zv(all_predictors())
 
-forest_rec <-
+forested_rec <-
   recipe(class ~ ., data = forested_train) |>
   step_orderNorm(all_numeric_predictors()) |>
   step_lencode_mixed(county, outcome = "class")
 
-forest_int_rec <-
-  forest_rec |>
+forested_int_rec <-
+  forested_rec |>
   step_interact(!!forested_int_form)
 
-forest_spline_rec <-
-  forest_int_rec |>
+forested_spline_rec <-
+  forested_int_rec |>
   step_spline_natural(
     all_numeric_predictors(),
     -county,
@@ -673,14 +674,14 @@ forest_spline_rec <-
   ) |>
   step_lincomb(all_predictors())
 
-forest_set <-
+forested_set <-
   workflow_set(
     preproc = list(
       simple = bare_rec,
       "encoded + transformations" = transformed_rec,
-      encoded = forest_rec,
-      "encoded + interactions" = forest_int_rec,
-      "encoded + transformations + splines" = forest_spline_rec
+      encoded = forested_rec,
+      "encoded + interactions" = forested_int_rec,
+      "encoded + transformations + splines" = forested_spline_rec
     ),
     model = list(logistic_mle = logistic_reg())
   )
@@ -689,23 +690,21 @@ cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 ```
 
 ```{r}
+#| label: forest-logistic-load
+#| include: false
+# Fit by R/model-logistic.R in aml4td/forested_data. Kept out of the cached
+# chunk below since knitr's cache doesn't see objects made by assign().
+results_load("forested_logistic_res_set")
+forested_res <- forested_logistic_res_set
+```
+
+```{r}
 #| label: forest-logistic-run
 #| include: false
 #| cache: true
-forest_res <-
-  forest_set |>
-  workflow_map(
-    fn = "fit_resamples",
-    resamples = forested_rs,
-    control = control_resamples(save_pred = TRUE, save_workflow = TRUE),
-    metrics = cls_mtr,
-    seed = 693,
-    verbose = FALSE
-  )
-
 set.seed(365)
 brier_perm <-
-  forest_res |>
+  forested_res |>
   extract_workflow_set_result("simple_logistic_mle") |>
   collect_predictions(summarize = TRUE) |>
   permutations(permute = "class", times = 50) |>
@@ -724,14 +723,14 @@ brier_perm <-
   )
 
 glm_best <-
-  forest_res |>
+  forested_res |>
   rank_results(rank_metric = "brier_class") |>
   filter(.metric == "brier_class") |>
   slice_min(mean, n = 1)
 
 set.seed(799)
 glm_best_int <-
-  forest_res |>
+  forested_res |>
   extract_workflow_set_result(glm_best$wflow_id) |>
   int_pctl(times = 2000, metrics = cls_mtr)
 ```
@@ -750,17 +749,17 @@ We can assess each of these feature engineering steps by fitting logistic regres
 
 For each of the five preprocessing/model configurations, we'll resample the training set and estimate several performance metrics (but will focus on the Brier score). 
 
-@fig-forest-logistic displays the results from resampling each of our five logistic regression models. Most preprocessing steps yield incremental reductions in the Brier score. The most substantial improvement comes from replacing many county-level indicator variables with effect encoding. Normalization also appears to reduce the Brier score, although its error bars overlap with those of previous models---suggesting that this benefit may not be statistically significant. Overall, the best pipeline achieves approximately one-third lower Brier score compared to the simple model by improving how we represent the predictors.^[We'll discuss regularized models shortly, but in practice, we might _start_ with a complex model (such as Model #5) and use a penalized model to determine which model terms to keep. We'll do exactly that in the next section.] 
+@fig-forested-logistic displays the results from resampling each of our five logistic regression models. Most preprocessing steps yield incremental reductions in the Brier score. The most substantial improvement comes from replacing many county-level indicator variables with effect encoding. Normalization also appears to reduce the Brier score, although its error bars overlap with those of previous models---suggesting that this benefit may not be statistically significant. Overall, the best pipeline achieves approximately one-third lower Brier score compared to the simple model by improving how we represent the predictors.^[We'll discuss regularized models shortly, but in practice, we might _start_ with a complex model (such as Model #5) and use a penalized model to determine which model terms to keep. We'll do exactly that in the next section.] 
 
 ```{r}
-#| label: fig-forest-logistic
+#| label: fig-forested-logistic
 #| echo: false
 #| out-width: 70%
 #| fig-width: 6
 #| fig-height: 3
 #| fig-cap: Cross-validated Brier scores for several stages of feature engineering of the forestation data using basic logistic regression. The red dashed line represents the permutation estimate of the no-information rate. The error bars are 90% confidence intervals based on the naive standard error estimates produced during resampling.
 #| fig-alt: "Dot plot with horizontal error bars showing cross-validated Brier scores for five logistic regression pipelines. Pipelines are listed on the y-axis from simple to spline. A dashed vertical line marks the no-information rate. Each successive preprocessing step yields incremental improvement, with the largest gain from effect encoding. The spline model achieves the lowest Brier score, roughly one-third lower than the simple model."
-forest_res |>
+forested_res |>
   rank_results(rank_metric = "brier_class") |>
   filter(.metric == "brier_class") |>
   mutate(
@@ -781,17 +780,17 @@ forest_res |>
 #| label: logistic-spline-mtr
 #| include: false
 logistic_mtr <-
-  forest_res |>
+  forested_res |>
   extract_workflow_set_result(
     "encoded + transformations + splines_logistic_mle"
   ) |>
   collect_metrics(summarize = TRUE)
 ```
 
-Along with the Brier score values of `r signif(logistic_mtr$mean[logistic_mtr$.metric == "brier_class"], 3)`, the spline pipeline (i.e., Model #5) had the following resampling estimates: ROC AUC = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "roc_auc"], 3)`, a PR AUC = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "pr_auc"], 3)`, and a cross-entropy = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "mn_log_loss"], 3)`. During resampling, there were `r logistic_mtr$n[1]` resamples, leading to `r logistic_mtr$n[1]` ROC curves and corresponding performance metrics. By pooling predictions from all `r logistic_mtr$n[1]` assessment sets, we constructed _approximate_ ROC and calibration curves (@fig-forest-logistic-diag). The calibration curve indicates that the model reliably predicts samples with accuracy.  The ROC curve shows good class separation, although its shape is otherwise unremarkable. 
+Along with the Brier score values of `r signif(logistic_mtr$mean[logistic_mtr$.metric == "brier_class"], 3)`, the spline pipeline (i.e., Model #5) had the following resampling estimates: ROC AUC = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "roc_auc"], 3)`, a PR AUC = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "pr_auc"], 3)`, and a cross-entropy = `r signif(logistic_mtr$mean[logistic_mtr$.metric == "mn_log_loss"], 3)`. During resampling, there were `r logistic_mtr$n[1]` resamples, leading to `r logistic_mtr$n[1]` ROC curves and corresponding performance metrics. By pooling predictions from all `r logistic_mtr$n[1]` assessment sets, we constructed _approximate_ ROC and calibration curves (@fig-forested-logistic-diag). The calibration curve indicates that the model reliably predicts samples with accuracy.  The ROC curve shows good class separation, although its shape is otherwise unremarkable. 
 
 ```{r}
-#| label: fig-forest-logistic-diag
+#| label: fig-forested-logistic-diag
 #| dev: "ragg_png"
 #| echo: false
 #| out-width: 80%
@@ -800,7 +799,7 @@ Along with the Brier score values of `r signif(logistic_mtr$mean[logistic_mtr$.m
 #| fig-cap: Calibration and ROC curves for the pooled assessment sets for the logistic regression model and the full preprocessing pipeline (e.g. up to spline terms). The calibration plot used a moving window, where windows that span 10% of the data are computed with moving increments of 2%.
 #| fig-alt: "Two-panel figure. Left panel is a calibration curve plotting observed event rate versus predicted probability with a moving window; the curve closely follows the diagonal, indicating good calibration. Right panel is a ROC curve plotting sensitivity versus one minus specificity; the curve rises steeply and stays near the top-left corner, showing strong class separation."
 logistic_pred <-
-  forest_res |>
+  forested_res |>
   extract_workflow_set_result(
     "encoded + transformations + splines_logistic_mle"
   ) |>
@@ -867,12 +866,12 @@ In contrast, the right-hand panel has many more residuals near zero and signific
 #| warning: false
 #| fig-alt: "Faceted scatter plot of deviance residuals versus longitude for two logistic regression models. The left panel, without splines, shows large systematic spikes at specific longitude ranges for each class. The right panel, with spline terms, has residuals much closer to zero with substantially reduced systematic patterns, though a few individual residuals are larger than in the simpler model."
 logistic_resdiduals <-
-  forest_res |>
+  forested_res |>
   extract_workflow_set_result("encoded_logistic_mle") |>
   collect_predictions() |>
   mutate(Model = "No Splines") |>
   bind_rows(
-    forest_res |>
+    forested_res |>
       extract_workflow_set_result(
         "encoded + transformations + splines_logistic_mle"
       ) |>
@@ -935,7 +934,7 @@ map_resdiduals <-
   filter(!correct & abs(deviance) >= 1.25 & Model == "Spline Terms")
 
 leaflet() |>
-  addProviderTiles(providers$CartoDB.PositronNoLabels) |>
+  add_carto_tiles() |>
   addCircles(
     data = map_resdiduals,
     lng = ~longitude,
@@ -1072,7 +1071,7 @@ In either case, the logistic regression model does have a structure that lends i
 #| label: best-glm-fit
 #| include: false
 best_mle_wflow <-
-  forest_set |>
+  forested_set |>
   extract_workflow(id = "encoded + transformations + splines_logistic_mle")
 
 best_mle_fit <-
@@ -1239,7 +1238,7 @@ logistic_fit_tbl |>
 #| label: max-spline
 #| include: false
 features <-
-  forest_spline_rec |>
+  forested_spline_rec |>
   prep() |>
   bake(new_data = NULL, -class)
 
@@ -1534,26 +1533,12 @@ A significant limitation of most penalization methods involves their incompatibi
 ```{r}
 #| label: glmn-calc
 #| include: false
-#| cache: true
+# The penalty values used by R/model-glmnet.R in aml4td/forested_data, which
+# tunes the "encoded + transformations + splines" workflow
 glmn_pen <- 10^seq(-6, -1, length.out = 50)
-glmn_grid <- crossing(penalty = glmn_pen, mixture = c(0:4) / 4)
 
-glmn_spec <-
-  logistic_reg(penalty = tune(), mixture = tune()) |>
-  set_engine("glmnet", path_values = !!glmn_pen)
-
-glmn_wflow <-
-  best_mle_wflow |>
-  update_model(glmn_spec)
-
-glmn_res <-
-  glmn_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = glmn_grid,
-    control = control_grid(save_pred = TRUE, save_workflow = TRUE),
-    metrics = cls_mtr
-  )
+results_load("forested_glmnet_res")
+glmn_res <- forested_glmnet_res
 
 glmn_best_param <- select_best(glmn_res, metric = "brier_class")
 glmn_best_metric <- show_best(glmn_res, metric = "brier_class", n = 1)
@@ -1948,170 +1933,6 @@ The _posterior predictive distribution_ is used to generate predictions for new 
 
 `r r_comp("cls-linear.html#sec-logistic-bayes")`
 
-## Generalized Additive Models {#sec-cls-gam}
-
-`r r_comp("cls-linear.html#sec-cls-gam")`
-
-## Linear Support Vector Machines {#sec-cls-svm-lin}
-
-Support vector machines (SVMs) have been a staple in machine learning for the last few decades.  @cristianini2000introduction is a good resource for beginners.  We'll first introduce them here and constrain ourselves to linear classifiers. This will help concentrate on the model's loss function and a basic classifier. Later, in @sec-cls-svm-nlin, we'll see the well-known version of the model that uses the "kernel trick" to enable nonlinear class boundaries. 
-
-SVMs are driven by an objective function colloquially called **hinge loss** [@boser1992training;@cortes1995support;@wahba1999support]. For now, we'll assume that there are two outcome class levels. We'll also recode the target variable so that these two classes are represented as $\tilde{y} \in \pm 1$ (as opposed to the standard 0/1 encoding). SVMs are _not_ designed to naturally generate class probability estimates. Instead, they generate a predictive score on the real line, with zero as the default threshold for differentiating between the two classes. We'll denote the prediction function for the score as $\eta$, recycling notation from @eq-logit. While SVMs do not automatically create logit values, the linear classifiers are parameterized with a linear predictor function $\eta =\beta_0 + \boldsymbol{x}_{i}'\boldsymbol{\beta}$.
-
-Let's briefly recall a different loss function for a binary classifier. The Brier score estimates the squared error between the probability estimate ($\pi$) and the observed classes (0/1). Let's focus on the first class, say the event of interest, being predicted. When the model is perfect, both the estimate and the observed values are zero (or one, depending on teh true calss). However, as the probability estimate decreases from 1.0 to 0.5, the loss increases quadratically. If we have a probability of 0.75, the Brier score does assign some loss to the data point. Its hard classification is still correct, but the probability estimate is not perfect, and the loss reflects this. This is visualized in @fig-svm-loss.
-
-Hinge loss treats any predicted score that is greater than 1.0 as perfect and assigns zero loss^[Instead of a value of 1.0, we can parameterize the cutpoint.]. If the hard class prediction is still correct but not perfect (i.e., $0.0 \le \eta \le 1.0$), a loss is assigned that is increasingly linear as the values become closer to 0.0. This is also the loss for incorrect hard class predictions ($\eta \lt 0.0$). Mathematically, the loss is $max(0, 1 - \tilde{y}\eta)$
-
-```{r}
-#| label: fig-svm-loss
-#| echo: false
-#| out-width: 60%
-#| fig-width: 5
-#| fig-height: 3.5
-#| dev: "ragg_png"
-#| fig-cap: "Three loss functions shown against a score value on the real line, denoted as $\\eta$. For some models, this could be the logit value or a general linear predictor."
-losses <- 
-  tibble(probability =  seq(0.001, 0.999, length.out = 100)) |>
-  mutate(
-    Logit = log(probability / (1 - probability)),
-    Brier = (1 - probability)^2,
-    `Cross-Entropy` = -log(probability),
-    Hinge = pmax(0, 1 - log(probability / (1 - probability)))
-  ) |>
-  pivot_longer(
-    cols = c(-probability, -Logit),
-    names_to = "Metric",
-    values_to = "Loss"
-  )
-
-losses |>
-  filter(Logit >= -3 & Logit <= 3) |> 
-  ggplot(aes(Logit, Loss, group = Metric, col = Metric)) +
-  geom_vline(xintercept = c(-1, 1), lty = 3) + 
-  geom_path() +
-  labs(x = expression(eta)) +
-  theme(legend.position = "top")
-```
-
-SVM models are based on the objective function: 
-
-$$
-L(\tilde{y}; \beta_0, \boldsymbol{\beta}) = \frac{\mathcal{C}}{n_{tr}}\sum_{i=1}^{n_{tr}}\Big(  \underbrace{max\left[0, 1 - \tilde{y}_i \left(\beta_0 + \boldsymbol{x}_{i}'\boldsymbol{\beta}\right)\right]}_{\text{loss value}}\Big) + \underbrace{||\boldsymbol{\beta}||^2}_{\text{penalty}}
-$$ {#eq-svm-cls-loss}
-
-The summation on the left is the accumulation of hinge loss values. Again, note that well-predicted data points ($\eta \ge 1$) contribute nothing to this statistic. The constant $\mathcal{C}$ is the _cost value_. This is a tuning parameter that modulates how much effort the model should exert to predict all training set values as well as possible. Tuning this value enables us to modulate model complexity. For linear SVM classifiers, the cost function has a negligible impact on performance. However, we'll see in @sec-cls-svm-nlin that this parameter has a profound effect on the model's quality. Linear classifiers have a much higher model bias than their nonlinear counterparts and simply lack the flexibility to overfit at unreasonably large cost values. 
-
-The second term in @eq-svm-cls-loss summarizes the overall magnitude of the model parameters, apart from the intercept. This acts as a regularizing term, similar to the ridge penalty^[In fact, some representations of this equation divide both terms by $\gamma = 1/\mathcal{C}$, so that the tuning parameter is a coefficient for the squared norm of the parameters.]. Since this term sums the squared coefficients, SVM models require all numeric predictors to have the same mean and standard deviation, or to be on at least the same scale. 
-
-The linear SVM prediction equation can be derived from this objective function. When predicting an unknown sample $\boldsymbol{u}$, it is: 
-
-$$
-\hat{\eta} = \hat{\beta}_0+\sum_{i=1}^{n_{tr}} \tilde{y}_i\hat{\alpha}_i \left(\sum_{j=1}^p x_{ij} u_j \right) = \hat{\beta}_0+\sum_{i=1}^{n_{tr}} \tilde{y}_i\hat{\alpha}_i \boldsymbol{x}_i'\boldsymbol{u}
-$$ {#eq-svm-linear-model}
-
-where the $\alpha_i$ model parameters ($i = 1, \ldots, n_{tr}$) are non-negative. For a linear SVM classifier, we can write this equation as a familiar slope/intercept model:
-
-$$
-\hat{\eta} = \hat{\beta}_0 + \left[\boldsymbol{X}'(\hat{\boldsymbol{\alpha}} \circ \tilde{y}_i)\right] \boldsymbol{u} = \hat{\beta}_0 + \boldsymbol{u}'\hat{\boldsymbol{\beta}}
-$$
-
-where neither $\boldsymbol{X}$ nor $\boldsymbol{u}$ contain elements for the intercept and $\circ$ denotes element-wise multiplication. 
-
-One interesting aspect of this result is that training-set points with score predictions greater than 1.0 are assigned $\alpha_i = 0$. This means that the most confidently predicted samples have no direct effect on the prediction equation _since they have no impact on @eq-svm-cls-loss. _ The training set points with strictly positive values are called the _support vectors_ since the prediction equation is composed of these values. This result indicates that some portion of the training set must be stored by the model, which can make it unattractive for large training sets.
-
-Again, SVMs only produce predictive score values. To convert them to class probabilities, Platt scaling [@platt1999probabilistic] is used to estimate a slope and intercept for a logistic function that takes $\hat{\eta}$ as input and produces probability-like estimates. We'll show an example of this below.
-
-For multiclass SVM models, a set of distinct $C$ one-class-versus-all binary SVM models is created and trained separately. The hard class predictions are assigned to whichever model predicted the largest value of $\hat{\eta}_{ij}$ (across $j$). Platt scaling is again used to create class probability estimates. An alternative is to use a collection of $C(C-1)/2$ pairwise SVM models. 
-
-```{r}
-#| label: forestation-svm-linear
-#| include: false
-#| cache: true
-svm_spec <- 
-  svm_linear(mode = "classification") |> 
-  set_engine("kernlab")
-
-forest_svm_linear_set <-
-  workflow_set(
-    preproc = list(
-      simple = bare_rec,
-      "encoded + transformations" = transformed_rec,
-      encoded = forest_rec,
-      "encoded + interactions" = forest_int_rec,
-      "encoded + transformations + splines" = forest_spline_rec
-    ),
-    model = list(`SVM (linear)` = svm_spec)
-  )
-
-forest_svm_linear_res <-
-  forest_svm_linear_set |>
-  workflow_map(
-    fn = "fit_resamples",
-    resamples = forested_rs,
-    control = control_resamples(save_pred = TRUE, save_workflow = TRUE),
-    metrics = cls_mtr,
-    seed = 693,
-    verbose = FALSE
-  )
-
-set.seed(83672)
-svm_linear_fit <- fit_best(forest_svm_linear_res)
-ksvm_fit <- svm_linear_fit |> extract_fit_engine()
-num_sv <- commas(ksvm_fit@nSV)
-plat_coef <- signif(unlist(ksvm_fit@prob.model), 3)
-```
-
-Let's see how this model performed on the forestation data. The same set of preprocessing options used for the logistic model was applied to the SVM model, with a fixed cost of $\mathcal{C} = 1.0$. The results were very similar to those of the unpenalized logistic model, as seen in @fig-forest-logistic-svm. 
-
-```{r}
-#| label: fig-forest-logistic-svm
-#| echo: false
-#| out-width: 70%
-#| fig-width: 6
-#| fig-height: 3.1
-#| fig-cap: Cross-validated Brier scores for several stages of feature engineering of the forestation data using basic logistic regression and linear SVMs. 
-bind_rows(
-  forest_res |>
-    rank_results(rank_metric = "brier_class") |>
-    filter(.metric == "brier_class") |>
-    mutate(
-      pipeline = gsub("_logistic_mle", "", wflow_id),
-      pipeline = factor(pipeline),
-      pipeline = reorder(pipeline, -mean),
-      ci_pm = qnorm(0.95) * std_err,
-      Model = "Logistic Regresison"
-    ),
-  forest_svm_linear_res |>
-    rank_results(rank_metric = "brier_class") |>
-    filter(.metric == "brier_class") |>
-    mutate(
-      pipeline = gsub("_SVM (linear)", "", wflow_id, fixed = TRUE),
-      pipeline = factor(pipeline),
-      pipeline = reorder(pipeline, -mean),
-      ci_pm = qnorm(0.95) * std_err,
-      Model = "SVM (Linear)"
-    )
-) |>
-  ggplot(aes(mean, pipeline, col = Model)) +
-  geom_point(position = position_dodge(width = 0.5)) +
-  geom_errorbar(
-    aes(xmin = mean - ci_pm, xmax = mean + ci_pm),
-    width = 1 / 3,
-    position = position_dodge(width = 0.5)
-  ) +
-  labs(x = "Brier Score", y = NULL) +
-  theme(legend.position = "top") 
-```
-
-As before, the most complex feature-engineering strategy yielded the best performance for these data. If we were to fit that pipeline on the training set, we'd find that `r num_sv` training set points (out of `r commas(nrow(forested_train))`) were support vectors (and had non-zero $\alpha_i$ values). For this fit, the equation used by Platt scaling to convert the $\hat{\eta}$ scores to probability-like values for the forested class level was: 
-
-$$
-\hat{\pi}_i = \Big[1 + \exp(`r plat_coef[["B"]]` `r plat_coef[["A"]]`\, \hat{\eta}) \Big]^{-1}
-$$
-We'll delve into more details of these models in the next chapter, including more on preprocessing requirements. 
-
-`r r_comp("cls-linear.html#sec-cls-svm-lin")`
-
 ## Multinomial Regression {#sec-multinomial-reg}
 
 Logistic regression is technically constrained to use outcomes with two possible classes. Its multiclass analog is called _multinomial regression_, primarily because the outcome data are assumed to follow a multinomial distribution. The most basic model is parameterized such that each class level has its own linear predictor $\eta_{j} = \boldsymbol{x}'\boldsymbol{\beta}_{j}$. The fundamental complication is that the $C$ probability estimates must sum to 1 and this constraint must be addressed when estimating models.
@@ -2149,44 +1970,8 @@ Apart from these aspects, almost everything discussed in @sec-logistic-reg appli
 
 `r r_comp("cls-linear.html#sec-multinomial-reg")`
 
+## Generalized Additive Models {#sec-cls-gam}
+
+`r r_comp("cls-linear.html#sec-cls-gam")`
+
 ## Chapter References {.unnumbered}
-
-```{r}
-#| label: cls-linear-results
-#| include: false
-forest_linear_res <-
-  forest_res |>
-  mutate(
-    metrics = map(result, ~ collect_metrics(.x, summarize = FALSE)),
-    best = map(result, ~ select_best(.x, metric = "brier_class")),
-    pred = map2(result, best, ~ collect_predictions(.x, parameters = .y))
-  )
-
-forest_linear_mtr <-
-  forest_linear_res |>
-  dplyr::select(wflow_id, metrics) |>
-  unnest(cols = metrics)
-
-forest_linear_pred <-
-  forest_linear_res |>
-  dplyr::select(wflow_id, pred) |>
-  unnest(cols = pred)
-
-save(
-  forest_linear_mtr,
-  forest_linear_pred,
-  file = "../RData/forest_linear_res.RData"
-)
-
-forest_logistic_set_res <- forest_res |> butcher::butcher()
-
-save_obj(forest_logistic_set_res)
-
-forest_svm_linear_set_res <- forest_svm_linear_res |> butcher::butcher()
-save_obj(forest_svm_linear_set_res)
-
-forest_glmnet_set_res <- as_workflow_set(
-  "glmnet" = glmn_res |> butcher::butcher()
-)
-save_obj(forest_glmnet_set_res)
-```

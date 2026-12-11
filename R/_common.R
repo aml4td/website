@@ -96,68 +96,6 @@ val_roc_curves <- function(x, prev = NULL) {
 
 is_m1_mac <- Sys.info()["machine"] == "arm64"
 
-# ------------------------------------------------------------------------------
-# Try to avoid repetition when saving
-
-save_new_version <- function(x, pth, verbose) {
-  it_exists <- file.exists(pth)
-  if (!it_exists) {
-    return(TRUE)
-  }
-  #load(pth)
-  #obj_name <- basename(pth)
-  #obj_name <- gsub(".RData", "", obj_name, fixed = TRUE)
-  #diffs <-
-  #  waldo::compare(
-  #    get(obj_name),
-  #    x,
-  #    ignore_srcref = TRUE,
-  #    ignore_function_env = TRUE,
-  #    ignore_formula_env = TRUE
-  #  )
-  #if (verbose) {
-  #  cat(cli::rule(obj_name), "\n")
-  #  print(diffs)
-  #}
-  #length(diffs) > 0
-  it_exists
-}
-
-save_obj <- function(x, verbose = FALSE) {
-  cl <- match.call()
-  nm <- as.character(cl$x)
-  assign(nm, x)
-  file_nm <- glue::glue("../RData/{nm}.RData")
-
-  # are there differences?
-  should_save <- try(save_new_version(x, file_nm, verbose), silent = TRUE)
-  if (inherits(should_save, "try-error")) {
-    should_save <- TRUE
-  }
-  if (should_save) {
-    save(
-      list = nm,
-      file = file_nm,
-      version = 3,
-      compress = TRUE,
-      compression_level = 9
-    )
-  }
-  invisible(file.exists(nm))
-}
-
-save_if_missing <- function(x) {
-  cl <- match.call()
-  nm <- as.character(cl$x)
-  assign(nm, x)
-  file_nm <- glue::glue("../RData/{nm}.RData")
-  nm_exists <- file.exists(file_nm)
-  if (!nm_exists) {
-    save(x, file = file_nm)
-  }
-  invisible(x)
-}
-
 export_resamples <- function(x, label = NULL) {
   if (inherits(x, "tune_results")) {
     cl <- match.call()
@@ -259,10 +197,6 @@ pval <- function(x, format = "html", max_zeros = 4) {
   res
 }
 
-commas <- function(x) {
-  format(x, scientific = FALSE, big.mark = ",")
-} 
-
 # ------------------------------------------------------------------------------
 # From recipes::names0 and used in shinylive chunks; see https://github.com/aml4td/website/pull/80
 
@@ -271,6 +205,49 @@ names_zero_padded <- function(num, prefix = "x", call = rlang::caller_env()) {
   ind <- format(seq_len(num))
   ind <- gsub(" ", "0", ind)
   paste0(prefix, ind)
+}
+
+# ------------------------------------------------------------------------------
+
+# Basemap for leaflet maps
+
+# CARTO has required an API key on its basemap tiles since September 2026 and
+# `leaflet::addProviderTiles()` cannot pass one, so the tile URL is built here.
+# The key is read from the environment to keep it out of the repository. It is
+# still visible in the rendered HTML, so restrict it to the site's host in the
+# CARTO basemaps dashboard.
+carto_api_key <- function(call = rlang::caller_env()) {
+  key <- Sys.getenv("CARTO_API_KEY")
+  if (!nzchar(key)) {
+    cli::cli_abort(
+      c(
+        "A CARTO basemaps API key is needed to draw the maps.",
+        "i" = "Set {.envvar CARTO_API_KEY} in {.file ~/.Renviron} (e.g., with
+               {.run usethis::edit_r_environ()}) and restart R.",
+        "i" = "A key can be requested at {.url https://carto.com/basemaps/apikey/}."
+      ),
+      call = call
+    )
+  }
+  key
+}
+
+add_carto_tiles <- function(map, style = "light_nolabels") {
+  url <- paste0(
+    "https://{s}.basemaps.cartocdn.com/",
+    style,
+    "/{z}/{x}/{y}{r}.png?key=",
+    carto_api_key()
+  )
+  leaflet::addTiles(
+    map,
+    urlTemplate = url,
+    attribution = paste(
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      'contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
+    ),
+    options = leaflet::tileOptions(subdomains = "abcd", maxZoom = 20)
+  )
 }
 
 # ------------------------------------------------------------------------------
