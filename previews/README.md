@@ -5,8 +5,8 @@ Publish a work-in-progress version of the book to <https://dev.aml4td.org> so a 
 Production is unchanged and unaffected. It is still:
 
 ```sh
-quarto render
-quarto publish gh-pages --no-render     # -> https://aml4td.org
+q2 render
+q2 publish gh-pages --no-render     # -> https://aml4td.org
 ```
 
 ## Quick reference
@@ -57,7 +57,7 @@ Choosing a slug is worth a moment's thought. A branch-named preview follows that
 
 Two behaviours to know. It renders the **working tree**, so uncommitted edits show up in the preview — but the commit recorded in the banner is the last commit, so a preview of uncommitted work is labelled with the previous sha. And to preview someone else's PR: `gh pr checkout 123 && previews/2-publish-dev.sh pr-123`.
 
-Measured on the real book: about **2 minutes** to publish, another **30 seconds** before Pages serves it. A render that reuses `_freeze` entirely takes about 1m30s.
+Measured on the real book with Quarto 2 (2.0.51): the render takes about **10 minutes** with a warm `_cache/`, then another **30 seconds** before Pages serves it. Quarto 2 ignores `freeze` and `_freeze/` ([quarto-dev/q2#1204](https://github.com/quarto-dev/q2/issues/1204)), so every chapter runs its R code and only the knitr cache saves time. With Quarto 1, a render that reused `_freeze` entirely took about 1m30s.
 
 ---
 
@@ -76,7 +76,7 @@ What updating does:
 - **Removes stale files.** The sync is `rsync --delete` scoped to that one subdirectory, so a deleted chapter's page disappears from the preview.
 - **Leaves other previews alone.** Only the slug you name changes.
 - **Updates the index row rather than adding one** — branch, commit and timestamp for that slug are rewritten.
-- **May change `_freeze/`.** If the branch altered R code, the render re-executes it and rewrites tracked files under `_freeze/`. The script prints exactly which, and leaves them alone, because they are real computed results. Commit them onto the branch if they belong there, or `git checkout -- _freeze && git clean -fd _freeze`.
+- **May change `_freeze/`.** This applies to Quarto 1 only; Quarto 2 (2.0.51) does not write `_freeze/`. If the branch altered R code, the render re-executes it and rewrites tracked files under `_freeze/`. The script prints exactly which, and leaves them alone, because they are real computed results. Commit them onto the branch if they belong there, or `git checkout -- _freeze && git clean -fd _freeze`.
 
 One quirk: republishing the *same commit* still produces a commit on the staging branch. Quarto emits HTML attributes in a non-deterministic order, so two renders of identical sources differ by a few dozen lines of reordered attributes. Harmless — but it means the "no changes to publish" message essentially never appears for this book.
 

@@ -264,7 +264,7 @@ dev_banner_yaml() {
   cat <<YAML
 format:
   html:
-    include-in-header:
+    include-in-header: !prefer
       - text: |
           <style>
           .dev-preview-banner {
