@@ -201,6 +201,17 @@ results_load <- function(stem, envir = parent.frame()) {
   invisible(obj_names)
 }
 
+# MD5 sums of the cached files for `stems`. Chunks with `cache: true` that use
+# loaded results should set `cache.extra: !expr results_hash("<stem>")` so that
+# a new download of the results invalidates their knitr cache.
+results_hash <- function(stems) {
+  files <- purrr::map_chr(
+    stems,
+    ~ results_path(results_dataset(.x), paste0(.x, ".RData"))
+  )
+  unname(tools::md5sum(files))
+}
+
 # ------------------------------------------------------------------------------
 # Shortcuts for each data set
 

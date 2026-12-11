@@ -14,6 +14,7 @@ source("../R/results_functions.R")
 source("../R/_themes.R")
 source("../R/_themes_ggplot.R")
 source("../R/_themes_gt.R")
+source("../R/tree_functions.R")
 
 # ------------------------------------------------------------------------------
 # Required packages
@@ -43,8 +44,6 @@ tidymodels_prefer()
 set_options()
 daemons(parallel::detectCores())
 theme_set(thm_lt)
-
-source("../R/compare_models.R")
 
 # ------------------------------------------------------------------------------
 # load data
@@ -522,9 +521,6 @@ forested_train_encoded <-
   bake(prep_binary_rec, new_data = NULL)
 
 binary_split_model <-
-  rpart(class ~ ., data = forested_train_encoded)
-
-binary_split_model <-
   rpart(
     class ~ .,
     control = rpart.control(
@@ -538,9 +534,6 @@ binary_split_model <-
 
 max_depth_binary_split_model <-
   max(rpart:::tree.depth(as.integer(row.names(binary_split_model$frame))))
-
-first_surr <- rownames(data.frame(adjacent_split_model$splits)[2, ])
-first_surr <- name_key$text[name_key$variable == first_surr]
 ```
 
 For continuous predictors, the conventional process of finding the optimal split point involves evaluating all possible binary partitions of the data based on the predictor values. The algorithm first orders the samples by predictor values, then evaluates splits between adjacent unique values. For each potential split point, it computes the chosen split criterion and selects the split that optimizes it.
@@ -1010,13 +1003,13 @@ obl_cart_nodes <- sum(obl_cart_fit$fit$frame[, "var"] == "<leaf>")
 # ------------------------------------------------------------------------------
 
 set.seed(181)
-obl_fit <-
+obl_demo_fit <-
   rand_forest(min_n = 250, trees = 1) |>
   set_engine("aorsf") |>
   set_mode("classification") |>
   fit(class ~ ., data = logit_dat)
 
-# obl_fit |>
+# obl_demo_fit |>
 #   extract_fit_engine() |>
 #   extract_rules() |>
 #   slice(1) |>
@@ -1026,7 +1019,7 @@ obl_fit <-
 
 obl_pred <- grid
 obl_pred$class <- logit_dat$class[1]
-obl_pred$.pred_one <- predict(obl_fit, obl_pred, type = "prob")$.pred_one
+obl_pred$.pred_one <- predict(obl_demo_fit, obl_pred, type = "prob")$.pred_one
 obl_pred$split <- "Oblique"
 ```
 
@@ -1408,58 +1401,10 @@ These models require minimal maintenance; they require almost no data preprocess
 The downside to these models is that their split selection is biased towards predictors with higher information content (i.e., many unique values). Despite this, CART is a staple of ML modeling. 
 
 ```{r}
-#| label: forest-cart-load
-#| include: false
-# Fit by R/model-cart.R in aml4td/forested_data. Kept out of the cached
-# chunk below since knitr's cache doesn't see objects made by assign().
-results_load("forested_cart_res")
-```
-
-```{r}
 #| label: forest-cart
 #| include: false
-#| cache: true
-cart_spec <-
-  decision_tree(
-    cost_complexity = tune(),
-    tree_depth = tune(),
-    min_n = tune()
-  ) |>
-  set_mode("classification")
-
-cart_wflow <- workflow(class ~ ., cart_spec)
-
-cart_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  fit <- extract_fit_engine(x)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules() |>
-    dplyr::mutate(
-      terms = purrr::map_chr(rules, rlang::expr_deparse, width = 10^4),
-      terms = strsplit(terms, split = "&"),
-      num_terms = purrr::map_int(terms, length)
-    ) |>
-    dplyr::summarize(
-      `Mean Rule Size` = mean(num_terms),
-      `# Terminal Nodes` = length(num_terms)
-    ) |>
-    tidyr::pivot_longer(
-      c(`Mean Rule Size`, `# Terminal Nodes`),
-      names_to = ".metric",
-      values_to = ".estimate"
-    ) |>
-    dplyr::mutate(.estimator = "none")
-  dplyr::bind_rows(preds, rules)
-}
+# Tuned by R/model-cart.R in aml4td/forested_data
+results_load("forested_cart_res")
 
 forested_cart_best <- select_best(forested_cart_res, metric = "brier_class")
 
@@ -1468,244 +1413,57 @@ forested_cart_pred <-
   collect_predictions(parameters = forested_cart_best) |>
   mutate(wflow_id = "CART") |>
   relocate(wflow_id)
-
-forested_cart_mtr_ex <-
-  forested_cart_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-c5-load
-#| include: false
-# Fit by R/model-c5.R in aml4td/forested_data. Kept out of the cached
-# chunk below since knitr's cache doesn't see objects made by assign().
-results_load("forested_c5_res")
 ```
 
 ```{r}
 #| label: forest-c5
 #| include: false
-#| cache: true
-c5_spec <-
-  decision_tree(min_n = tune()) |>
-  set_engine("C5.0", CF = tune()) |>
-  set_mode("classification")
-
-c5_wflow <- workflow(class ~ ., c5_spec)
-
-c5_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  mold <- x$pre$mold
-  train_data <- dplyr::bind_cols(mold$outcomes, mold$predictors)
-  fit <- extract_fit_engine(x)
-  fit <- lorax:::as.party.C5.0(fit, data = train_data)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules() |>
-    dplyr::mutate(
-      terms = purrr::map_chr(rules, rlang::expr_deparse, width = 10^4),
-      terms = strsplit(terms, split = "&"),
-      num_terms = purrr::map_int(terms, length)
-    ) |>
-    dplyr::summarize(
-      `Mean Rule Size` = mean(num_terms),
-      `# Terminal Nodes` = length(num_terms)
-    ) |>
-    tidyr::pivot_longer(
-      c(`Mean Rule Size`, `# Terminal Nodes`),
-      names_to = ".metric",
-      values_to = ".estimate"
-    ) |>
-    dplyr::mutate(.estimator = "none")
-  dplyr::bind_rows(preds, rules)
-}
+# Tuned by R/model-c5.R in aml4td/forested_data
+results_load("forested_c5_res")
 
 forested_c5_best <- select_best(forested_c5_res, metric = "brier_class")
-
-forested_c5_pred <-
-  forested_c5_res |>
-  collect_predictions(parameters = forested_c5_best) |>
-  mutate(wflow_id = "C5.0") |>
-  relocate(wflow_id)
-
-forested_c5_mtr_ex <-
-  forested_c5_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-c5rules-load
-#| include: false
-# Fit by R/model-c5rules.R in aml4td/forested_data. Kept out of the cached
-# chunk below since knitr's cache doesn't see objects made by assign().
-results_load("forested_c5rules_res")
 ```
 
 ```{r}
 #| label: forest-c5rules
 #| include: false
-#| cache: true
-forested_c5rules_best <- select_best(forested_c5rules_res, metric = "brier_class")
+# Tuned by R/model-c5rules.R in aml4td/forested_data
+results_load("forested_c5rules_res")
 
-forested_c5rules_pred <-
-  forested_c5rules_res |>
-  collect_predictions(parameters = forested_c5rules_best) |>
-  mutate(wflow_id = "C5.0 Rules") |>
-  relocate(wflow_id)
-
-forested_c5rules_mtr_ex <-
-  forested_c5rules_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-cit-load
-#| include: false
-# Fit by R/model-cit.R in aml4td/forested_data. Kept out of the cached
-# chunk below since knitr's cache doesn't see objects made by assign().
-results_load("forested_cit_res")
+forested_c5rules_best <-
+  select_best(forested_c5rules_res, metric = "brier_class")
 ```
 
 ```{r}
 #| label: forest-cit
 #| include: false
-#| cache: true
-cit_spec <-
-  decision_tree(min_n = tune(), tree_depth = tune()) |>
-  set_engine("partykit", mincriterion = tune(), testtype = tune()) |>
-  set_mode("classification")
-
-forested_train |>
-  count(county) |>
-  mutate(percent = n / nrow(forested_train)) |>
-  arrange(desc(percent)) |>
-  add_rowindex() |>
-  arrange(percent) |>
-  mutate(cumulative = cumsum(percent)) |>
-  filter(.row <= 30)
-
-cit_rec <-
-  recipe(class ~ ., data = forested_train) |>
-  step_other(county, threshold = 0.14)
-
-cit_wflow <- workflow(cit_rec, cit_spec)
-
-cit_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  mold <- x$pre$mold
-  train_data <- dplyr::bind_cols(mold$outcomes, mold$predictors)
-  fit <- extract_fit_engine(x)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules() |>
-    dplyr::mutate(
-      terms = purrr::map_chr(rules, rlang::expr_deparse, width = 10^4),
-      terms = strsplit(terms, split = "&"),
-      num_terms = purrr::map_int(terms, length)
-    ) |>
-    dplyr::summarize(
-      `Mean Rule Size` = mean(num_terms),
-      `# Terminal Nodes` = length(num_terms)
-    ) |>
-    tidyr::pivot_longer(
-      c(`Mean Rule Size`, `# Terminal Nodes`),
-      names_to = ".metric",
-      values_to = ".estimate"
-    ) |>
-    dplyr::mutate(.estimator = "none")
-  dplyr::bind_rows(preds, rules)
-}
+# Tuned by R/model-cit.R in aml4td/forested_data
+results_load("forested_cit_res")
 
 forested_cit_best <- select_best(forested_cit_res, metric = "brier_class")
-
-forested_cit_pred <-
-  forested_cit_res |>
-  collect_predictions(parameters = forested_cit_best) |>
-  mutate(wflow_id = "CIT") |>
-  relocate(wflow_id)
-
-forested_cit_mtr_ex <-
-  forested_cit_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-oblique-tree-load
-#| include: false
-# Fit by R/model-obl.R in aml4td/forested_data. Kept out of the cached
-# chunk below since knitr's cache doesn't see objects made by assign().
-results_load("forested_obl_res_set")
-forested_obl_set_res <- forested_obl_res_set
 ```
 
 ```{r}
 #| label: forest-oblique-tree
 #| include: false
-#| cache: true
-obl_extract <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  mold <- x$pre$mold
-  train_data <- dplyr::bind_cols(mold$outcomes, mold$predictors)
-  fit <- extract_fit_engine(x)
-  preds <- active_predictors(fit) |>
-    dplyr::mutate(
-      .estimate = purrr::map_int(active_predictors, length),
-      .estimator = "none",
-      .metric = "# Active Predictors"
-    ) |>
-    select(-active_predictors)
-  rules <-
-    fit |>
-    extract_rules() |>
-    nrow()
-  rules <- tibble::tibble(
-    .estimate = rules,
-    .estimator = "none",
-    .metric = "# Terminal Nodes",
-    tree = 1
-  )
-  dplyr::bind_rows(preds, rules)
-}
+# Tuned by R/model-obl.R in aml4td/forested_data. The workflow set has one
+# result per method of estimating the linear combinations.
+results_load("forested_obl_res_set")
 
-forested_obl_res <- forested_obl_set_res |>
+forested_obl_res <-
+  forested_obl_res_set |>
   extract_workflow_set_result("basic_Ridge")
 
 # forested_obl_best <- select_best(forested_obl_res, metric = "brier_class")
 # override and use
 forested_obl_best <- tibble(min_n = 30L)
-
-forested_obl_pred <-
-  forested_obl_res |>
-  collect_predictions(parameters = forested_obl_best) |>
-  mutate(wflow_id = "Oblique (Ridge)") |>
-  relocate(wflow_id)
-
-forested_obl_mtr_ex <-
-  forested_obl_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
 ```
 
 ```{r}
 #| label: tree-statistics-calc
 #| echo: false
 #| cache: true
+#| cache.extra: !expr 'results_hash(c("forested_cart_res", "forested_c5_res", "forested_cit_res", "forested_obl_res_set", "forested_c5rules_res"))'
 set.seed(4932)
 forested_cart_bt <-
   forested_cart_res |>
@@ -1824,8 +1582,11 @@ forested_cart_rng <-
 
 # We re-do the model fit with no surrogate or competitor splits to get a better
 # assessment of the variable importance
+cart_wflow <- extract_workflow(forested_cart_res)
+
 cart_alt <-
-  cart_spec |>
+  cart_wflow |>
+  extract_spec_parsnip() |>
   finalize_model(forested_cart_best) |>
   set_engine("rpart", maxcompete = 0, maxsurrogate = 0)
 
@@ -1834,7 +1595,7 @@ cart_fit <-
   update_model(cart_alt) |>
   fit(forested_train)
 
-cart_fit_stat <- cart_fit |> cart_extract()
+cart_fit_stat <- tree_complexity_stats(cart_fit)
 cart_fit_vars <-
   cart_fit |>
   extract_fit_engine() |>
@@ -2054,13 +1815,6 @@ forested_c5_rng <-
   forested_c5_mtr |>
   dplyr::select(CF, min_n) |>
   map(range)
-
-c5_fit <-
-  c5_wflow |>
-  finalize_workflow(forested_c5_best) |>
-  fit(forested_train)
-
-c5_fit_stat <- c5_fit |> c5_extract()
 ```
 
 Of these two, $n_{min}$ tends to have the larger effect. To demonstrate, C5.0 was tuned on the example data using 25 candidates for $n_{min}$ ranging from `r forested_c5_rng[[2]][1]` to `r forested_c5_rng[[2]][2]` and confidence factors from `r round(forested_c5_rng[[1]][1], 3)` to  `r round(forested_c5_rng[[1]][2], 3)`. @fig-forested-c5 shows a plot of the results that is similar to the CART analysis.
@@ -2130,6 +1884,7 @@ Conditional inference trees [@hothorn2006unbiased] take a more statistically mot
 #| label: ctree-example
 #| include: false
 #| cache: true
+#| cache.extra: !expr 'results_hash("forested_data")'
 forested_train_alt <-
   recipe(class ~ ., data = forested_train) |>
   step_other(county, threshold = 0.019) |>
@@ -2153,13 +1908,13 @@ extract_info <- function(x, id) {
     )
 }
 
-cit_fit <- ctree(
+cit_screen_fit <- ctree(
   class ~ .,
   data = forested_train_alt,
   control = ctree_control(cores = 10, saveinfo = TRUE)
 )
-node_id <- nodeids(cit_fit)
-cit_info <- nodeapply(cit_fit, node_id, function(node) node$info)
+node_id <- nodeids(cit_screen_fit)
+cit_info <- nodeapply(cit_screen_fit, node_id, function(node) node$info)
 is_terminal <- map_lgl(cit_info, is.null)
 cit_selection <- map2_dfr(
   cit_info[!is_terminal],
@@ -2293,13 +2048,6 @@ forested_cit_rng <-
   dplyr::select(min_n, tree_depth, mincriterion) |>
   mutate(mincriterion = 1 - mincriterion) |>
   map(range)
-
-cit_fit <-
-  cit_wflow |>
-  finalize_workflow(forested_cit_best) |>
-  fit(forested_train)
-
-cit_fit_stat <- cit_fit |> cit_extract()
 ```
 
 Using the forestation data, conditional inference trees were tuned over the following parameters:
@@ -2457,14 +2205,6 @@ forested_obl_rng <-
   forested_obl_mtr |>
   dplyr::select(min_n) |>
   map(range)
-
-obl_fit <-
-  forested_obl_set_res |>
-  extract_workflow("basic_Ridge") |>
-  finalize_workflow(forested_obl_best) |>
-  fit(forested_train)
-
-obl_fit_stat <- obl_fit |> obl_extract()
 ```
 
 ```{r}
@@ -2477,12 +2217,12 @@ obl_fit_stat <- obl_fit |> obl_extract()
 #| fig-cap: "Tuning results for the oblique tree models showing how $n_{min}$ relates to the Brier score and the number of terminal nodes for each method of estimating the logistic regression model."
 #| fig-alt: "Two-panel scatter plot with smoothed trend lines for oblique tree tuning results. The left panel shows Brier score versus minimal node size, and the right panel shows Brier score versus number of terminal nodes, with separate trend lines for unpenalized, ridge, glmnet, and lasso logistic regression methods. All methods show similar trends, with lower Brier scores at smaller node sizes and more terminal nodes."
 obl_set_mtr <-
-  forested_obl_set_res |>
+  forested_obl_res_set |>
   mutate(res = map(result, collect_metrics, type = "wide")) |>
   select(wflow_id, res) |>
   unnest(res)
 
-forested_obl_set_res |>
+forested_obl_res_set |>
   mutate(res = map(result, collect_extracts)) |>
   select(wflow_id, res) |>
   unnest(res) |>

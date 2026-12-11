@@ -41,8 +41,6 @@ set_options()
 theme_set(theme_bw())
 daemons(parallel::detectCores())
 
-source("../R/compare_models.R")
-
 cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 
 # ------------------------------------------------------------------------------
@@ -209,12 +207,6 @@ results_load("forested_nb_res")
 ```{r}
 #| label: forested-nb-calcs
 #| include: false
-nb_best_res <- show_best(forested_nb_res, metric = "brier_class")
-forested_nb_mtr <-
-  forested_nb_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "naive Bayes") |>
-  relocate(wflow_id)
 forested_nb_best <- select_best(forested_nb_res, metric = "brier_class")
 
 forested_nb_pred <-
@@ -278,10 +270,7 @@ forested_nb_res |>
   dplyr::select(-.config, -id) |>
   unnest(.extracts) |>
   distinct() |>
-  inner_join(
-    select_best(forested_nb_res, metric = "brier_class"),
-    by = c("smoothness", "prop_terms")
-  ) |>
+  inner_join(forested_nb_best, by = c("smoothness", "prop_terms")) |>
   summarize(
     n = length(score),
     sd = sd(score),
@@ -529,29 +518,11 @@ MARS performs automatic feature selection: if a predictor is never used in a bas
 For using MARS with FDA with our forestation data, we initially generated a total of 200 features (apart from the intercept) during the growing phase. To tune the model, we considered additive and interaction models as well as using forward and backward removal strategies for the pruning phase. The number of retained terms was optimized to be between 2 and 50 final model terms. 
 
 ```{r}
-#| label: forested-fda-load
-#| include: false
-# Fit by R/model-fda.R in aml4td/forested_data. Kept out of the cached chunk
-# below since knitr's cache doesn't see objects made by assign().
-results_load("forested_fda_res")
-```
-
-```{r}
 #| label: forested-fda
 #| include: false
-#| cache: true
-# The workflow is refit with chosen parameters in the fda-details chunk
-fda_spec <-
-  discrim_flexible(
-    num_terms = tune(),
-    prod_degree = tune(),
-    prune_method = tune()
-  ) |>
-  set_engine("earth", nk = 201)
-
-fda_wflow <- workflow(class ~ ., fda_spec)
+# Tuned by R/model-fda.R in aml4td/forested_data
+results_load("forested_fda_res")
 ```
-
 
 ```{r}
 #| label: fda-details
@@ -563,15 +534,10 @@ forested_fda_best <- tibble(
 )
 
 fda_fit <-
-  fda_wflow |>
+  forested_fda_res |>
+  extract_workflow() |>
   finalize_workflow(forested_fda_best) |>
   fit(forested_train)
-
-forested_fda_mtr <-
-  forested_fda_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "FDA/MARS") |>
-  relocate(wflow_id)
 
 forested_fda_best_mtr <-
   forested_fda_res |>
@@ -580,12 +546,6 @@ forested_fda_best_mtr <-
     forested_fda_best,
     by = join_by(num_terms, prod_degree, prune_method)
   )
-
-forested_fda_pred <-
-  forested_fda_res |>
-  collect_predictions(parameters = forested_fda_best) |>
-  mutate(wflow_id = "FDA/MARS") |>
-  relocate(wflow_id)
 ```
 
 ```{r}
@@ -947,24 +907,12 @@ dists |>
 Outside of preprocessing methods, the primary tuning parameters are the number of neighbors, the weighting function, and the distance degree (if using a Minkowski distance). Recall from @fig-irrelevant-predictors that KNN models can be harmed when used with irrelevant predictors. As will be seen with these data, tuning an initial feature selection filter can improve model quality. 
 
 ```{r}
-#| label: forested-knn-load
-#| include: false
-# Fit by R/model-knn.R in aml4td/forested_data. Kept out of the cached chunk
-# below since knitr's cache doesn't see objects made by assign().
-results_load("forested_knn_res")
-```
-
-```{r}
 #| label: forested-knn
 #| include: false
-#| cache: true
-knn_best_res <- show_best(forested_knn_res, metric = "brier_class")
+# Tuned by R/model-knn.R in aml4td/forested_data
+results_load("forested_knn_res")
 
-forested_knn_mtr <-
-  forested_knn_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "knn") |>
-  relocate(wflow_id)
+knn_best_res <- show_best(forested_knn_res, metric = "brier_class")
 
 forested_knn_best <- select_best(forested_knn_res, metric = "brier_class")
 forested_knn_best_roc <-
@@ -974,12 +922,6 @@ forested_knn_best_roc <-
   dplyr::filter(.metric == "roc_auc") |>
   pluck("mean") |>
   signif(digits = 3)
-
-forested_knn_pred <-
-  forested_knn_res |>
-  collect_predictions(parameters = forested_knn_best) |>
-  mutate(wflow_id = "knn") |>
-  relocate(wflow_id)
 ```
 
 How well does this technique work for the forestation data? To start, we used preprocessing that included the same  random forest importance filter as @sec-naive-bayes (and tuned the proportion of predictors retained). After that, an effect encoding was used for the county column, and then an orderNorm transformation was applied to all predictors to standardize them to the same units and potentially remove skewness. The model was tuned over the proportion of features retained (5% to 100%), the number of neighbors (two through fifty), the Minkowski degree parameter (between 0.1 and 2.0), and the kernel functions listed in @fig-weight-kernels. A total of fifty configurations were evaluated using resampling, and the Brier scores are shown in @fig-knn-cls-tune. 
@@ -994,7 +936,6 @@ How well does this technique work for the forestation data? To start, we used pr
 #| fig-height: 3
 #| fig-cap: K-nearest neighbors tuning results for the forestation data.
 #| fig-alt: "Multi-panel tuning plot for K-nearest neighbors classification on forestation data. Panels show Brier score versus the number of neighbors, Minkowski distance parameter, proportion of predictors retained, and kernel function. Poor results occur with fewer than twenty neighbors. The distance parameter favors small values around 0.5. No single kernel function dominates."
-knn_best_res <- show_best(forested_knn_res, metric = "brier_class")
 autoplot(forested_knn_res, metric = "brier_class") +
   labs(y = "Brier Score")
 ```
