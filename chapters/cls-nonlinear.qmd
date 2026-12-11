@@ -10,6 +10,7 @@ knitr:
 #| label: cls-nonlinear-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 
 # ------------------------------------------------------------------------------
 
@@ -40,15 +41,13 @@ set_options()
 theme_set(theme_bw())
 daemons(parallel::detectCores())
 
-source("../R/compare_models.R")
-
 cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
-load("../RData/optimizers.RData")
+results_load("forested_data")
+results_load("forested_loss_examples")
 
 # ------------------------------------------------------------------------------
 # Gradient descent helpers
@@ -197,78 +196,31 @@ where $C_{x}$ is the number of levels of the qualitative predictor and $x_k$ and
 Despite the potentially unrealistic assumption of conditional independence among predictors, naive Bayes classifiers can demonstrate competitive predictive performance with other methods.  In addition, naive Bayes models can be computationally efficient since many of the calculations can be done in parallel.  Depending on how the conditional densities are computed, they can be easily added to database tables, and the final prediction can be executed using highly efficient SQL.
 
 ```{r}
-#| label: fewer-workers
-#| include: false
-# The naive Bayes calculations will use a lot of memory. We'll reduce
-# the number of parallel workers for now so that we don't take up
-# too much system memory
-
-daemons(0)
-daemons(6)
-```
-
-```{r}
 #| label: forested-nb
 #| include: false
 #| cache: false
 #| warning: false
-nb_rec <-
-  recipe(class ~ ., data = forested_train) |>
-  step_predictor_best(
-    all_predictors(),
-    score = "imp_rf",
-    prop_terms = tune()
-  )
-
-nb_wflow <- workflow(nb_rec, naive_Bayes(smoothness = tune(), Laplace = 1))
-
-get_filter_info <- function(x) x |> extract_recipe() |> tidy(number = 1)
-
-ctrl_nb <-
-  control_grid(
-    save_pred = TRUE,
-    save_workflow = TRUE,
-    extract = get_filter_info,
-    parallel_over = "resamples"
-  )
-
-set.seed(872)
-forest_nb_res <-
-  nb_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = crossing(
-      smoothness = seq(0.5, 1.5, by = 0.2),
-      prop_terms = (1:5 / 5)
-    ),
-    metrics = cls_mtr,
-    control = ctrl_nb
-  )
+# Fit by R/model-nb.R in aml4td/forested_data
+results_load("forested_nb_res")
 ```
 
 ```{r}
 #| label: forested-nb-calcs
 #| include: false
-nb_best_res <- show_best(forest_nb_res, metric = "brier_class")
-forest_nb_mtr <-
-  forest_nb_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "naive Bayes") |>
-  relocate(wflow_id)
-forest_nb_best <- select_best(forest_nb_res, metric = "brier_class")
+forested_nb_best <- select_best(forested_nb_res, metric = "brier_class")
 
-forest_nb_pred <-
-  forest_nb_res |>
-  collect_predictions(parameters = forest_nb_best) |>
+forested_nb_pred <-
+  forested_nb_res |>
+  collect_predictions(parameters = forested_nb_best) |>
   mutate(wflow_id = "naive Bayes") |>
   relocate(wflow_id)
 
-forest_nb_mtr_ex <-
-  forest_nb_pred |>
+forested_nb_mtr_ex <-
+  forested_nb_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
 
 metric_corr <-
-  forest_nb_res |>
+  forested_nb_res |>
   collect_metrics(type = "wide") |>
   dplyr::select(brier_class, roc_auc, mn_log_loss) |>
   cor() |>
@@ -277,7 +229,7 @@ metric_corr <-
 
 One potential downside for this model is that there is a tendency for the class probability estimates to be seriously miscalibrated. Since we treat the predictors as independent entities, we end up multiplying many probabilities together. When the predictors _are_ related, this means including redundant terms. When any set of probabilities is multiplied together, there is a tendency for the values to become polar; the products tend to migrate towards zero or one. This may not affect the ability of the model to separate classes, but it will compromise the accuracy of the probability estimates. Many predictions, when incorrect, are _confidently_ incorrect.
 
-@fig-nb-probs illustrates the probability distribution and calibration performance for one model candidate applied to the forestation data. The left panel demonstrates that the predicted probabilities exhibit a bimodal distribution, with the majority of observations concentrated near the boundaries of zero and one, while relatively few observations fall in the intermediate probability range. The right panel presents the corresponding calibration curve, which reveals severe miscalibration. Specifically, observations assigned predicted probabilities near zero exhibit observed event rates of approximately 10%, while those with predicted probabilities approaching one show similarly discordant observed rates. The intermediate probabilities are no better, with observed event rates clustering near 0.5 across multiple bins regardless of predicted probability.  The Brier score for these data is poor (`r round(forest_nb_mtr_ex$.estimate[forest_nb_mtr_ex$.metric == "brier_class"], 3)`) but the area under the ROC curve (`r round(forest_nb_mtr_ex$.estimate[forest_nb_mtr_ex$.metric == "roc_auc"], 3)`) shows good separation of the classes by the model.
+@fig-nb-probs illustrates the probability distribution and calibration performance for one model candidate applied to the forestation data. The left panel demonstrates that the predicted probabilities exhibit a bimodal distribution, with the majority of observations concentrated near the boundaries of zero and one, while relatively few observations fall in the intermediate probability range. The right panel presents the corresponding calibration curve, which reveals severe miscalibration. Specifically, observations assigned predicted probabilities near zero exhibit observed event rates of approximately 10%, while those with predicted probabilities approaching one show similarly discordant observed rates. The intermediate probabilities are no better, with observed event rates clustering near 0.5 across multiple bins regardless of predicted probability.  The Brier score for these data is poor (`r round(forested_nb_mtr_ex$.estimate[forested_nb_mtr_ex$.metric == "brier_class"], 3)`) but the area under the ROC curve (`r round(forested_nb_mtr_ex$.estimate[forested_nb_mtr_ex$.metric == "roc_auc"], 3)`) shows good separation of the classes by the model.
 
 ```{r}
 #| label: fig-nb-probs
@@ -289,7 +241,7 @@ One potential downside for this model is that there is a tendency for the class 
 #| fig-cap: An example of how the probability estimates produced by naive Bayes can have poor calibration properties.
 #| fig-alt: "Two-panel figure. The left panel shows histograms of predicted forestation probabilities faceted by class, revealing a strongly bimodal distribution with most predictions concentrated near zero and one. The right panel shows a calibration curve that deviates severely from the diagonal, indicating that predicted probabilities do not match observed event rates."
 p_nb_prob <-
-  forest_nb_pred |>
+  forested_nb_pred |>
   ggplot(aes(.pred_Yes)) +
   geom_histogram(binwidth = 0.025) +
   facet_wrap(~class, ncol = 1) +
@@ -297,7 +249,7 @@ p_nb_prob <-
   labs(x = "Probability of forestation")
 
 p_nb_cal <-
-  forest_nb_pred |>
+  forested_nb_pred |>
   cal_plot_windowed(class, .pred_Yes, window_size = 0.2, step_size = 0.025)
 
 p_nb_prob + p_nb_cal
@@ -313,15 +265,12 @@ To address these calibration issues, an initial feature filter could be helpful.
 #| fig-height: 3
 #| fig-cap: Aggregate feature rankings using a random forest importance score on the forestation data. The bands reflect 90% confidence intervals computed using replicates over cross-validation.
 #| fig-alt: "Horizontal dot plot with error bars showing random forest importance scores for each predictor. Annual precipitation has by far the highest score. Maximum vapor and longitude form a second tier. Several predictors cluster at intermediate values, while county, year, eastness, and westness show low importance. Error bars represent 90% confidence intervals from cross-validation replicates."
-forest_nb_res |>
+forested_nb_res |>
   collect_extracts() |>
   dplyr::select(-.config, -id) |>
   unnest(.extracts) |>
   distinct() |>
-  inner_join(
-    select_best(forest_nb_res, metric = "brier_class"),
-    by = c("smoothness", "prop_terms")
-  ) |>
+  inner_join(forested_nb_best, by = c("smoothness", "prop_terms")) |>
   summarize(
     n = length(score),
     sd = sd(score),
@@ -361,7 +310,7 @@ The predictions for the _best_ candidate are those shown in @fig-nb-probs. As no
 #| fig-height: 4
 #| fig-cap: Naive Bayes tuning results for the forestation data.
 #| fig-alt: "Line plot of naive Bayes tuning results with Brier score on the y-axis and the proportion of predictors retained on the x-axis, with lines distinguished by kernel bandwidth. Both Brier score and ROC AUC are best when all predictors are retained, and performance degrades substantially at 20% retention. Smaller bandwidths are slightly favored across all thresholds."
-autoplot(forest_nb_res, metric = c("brier_class", "roc_auc")) +
+autoplot(forested_nb_res, metric = c("brier_class", "roc_auc")) +
   labs(y = "Brier Score") +
   scale_colour_paletteer_d("calecopal::eschscholzia") +
   theme(legend.position = "top")
@@ -571,80 +520,32 @@ For using MARS with FDA with our forestation data, we initially generated a tota
 ```{r}
 #| label: forested-fda
 #| include: false
-#| cache: true
-fda_spec <-
-  discrim_flexible(
-    num_terms = tune(),
-    prod_degree = tune(),
-    prune_method = tune()
-  ) |>
-  set_engine("earth", nk = 201)
-
-fda_wflow <- workflow(class ~ ., fda_spec)
-
-fda_param <-
-  fda_wflow |>
-  extract_parameter_set_dials() |>
-  update(num_terms = num_terms(c(2, 100)))
-
-shears <- c("backward", "forward")
-
-set.seed(872)
-forest_fda_res <-
-  fda_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = crossing(num_terms = 2:50, prod_degree = 1:2, prune_method = shears),
-    param_info = fda_param,
-    metrics = cls_mtr,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      parallel_over = "everything"
-    )
-  )
-```
-
-```{r}
-#| label: reset-workers
-#| include: false
-daemons(0)
-daemons(parallel::detectCores())
+# Tuned by R/model-fda.R in aml4td/forested_data
+results_load("forested_fda_res")
 ```
 
 ```{r}
 #| label: fda-details
 #| include: false
-forest_fda_best <- tibble(
+forested_fda_best <- tibble(
   num_terms = 30,
   prune_method = "forward",
   prod_degree = 2
 )
 
 fda_fit <-
-  fda_wflow |>
-  finalize_workflow(forest_fda_best) |>
+  forested_fda_res |>
+  extract_workflow() |>
+  finalize_workflow(forested_fda_best) |>
   fit(forested_train)
 
-forest_fda_mtr <-
-  forest_fda_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "FDA/MARS") |>
-  relocate(wflow_id)
-
-forest_fda_best_mtr <-
-  forest_fda_res |>
+forested_fda_best_mtr <-
+  forested_fda_res |>
   collect_metrics() |>
   inner_join(
-    forest_fda_best,
+    forested_fda_best,
     by = join_by(num_terms, prod_degree, prune_method)
   )
-
-forest_fda_pred <-
-  forest_fda_res |>
-  collect_predictions(parameters = forest_fda_best) |>
-  mutate(wflow_id = "FDA/MARS") |>
-  relocate(wflow_id)
 ```
 
 ```{r}
@@ -734,7 +635,7 @@ num_main <- nrow(fda_coefs) - 1 - num_int
 num_ind <- length(grep("county", fda_coefs$`Model Term`))
 ```
 
-We can see how this worked out in @fig-fda-tune. Performance leveled off around 25-35 terms for each pruning method, with forward selection showing a tiny advantage for these data. Models with interaction effects were uniformly more successful than additive models. An interaction model using forward selection and 30 terms appears to be a reasonable choice. This configuration had an estimated Brier score of `r round(forest_fda_best_mtr$mean[forest_fda_best_mtr$.metric == "brier_class"], 3)` and an area under the ROC curve of `r round(forest_fda_best_mtr$mean[forest_fda_best_mtr$.metric == "roc_auc"], 3)`.
+We can see how this worked out in @fig-fda-tune. Performance leveled off around 25-35 terms for each pruning method, with forward selection showing a tiny advantage for these data. Models with interaction effects were uniformly more successful than additive models. An interaction model using forward selection and 30 terms appears to be a reasonable choice. This configuration had an estimated Brier score of `r round(forested_fda_best_mtr$mean[forested_fda_best_mtr$.metric == "brier_class"], 3)` and an area under the ROC curve of `r round(forested_fda_best_mtr$mean[forested_fda_best_mtr$.metric == "roc_auc"], 3)`.
 
 ```{r}
 #| label: fig-fda-tune
@@ -746,7 +647,7 @@ We can see how this worked out in @fig-fda-tune. Performance leveled off around 
 #| fig-height: 4
 #| fig-cap: FDA-MARS tuning results for the forestation data.
 #| fig-alt: "Faceted line plot of FDA-MARS tuning results with two panels for forward and backward selection pruning. Brier score is on the y-axis and the number of model terms on the x-axis, with separate lines for additive and interaction model types. Performance levels off around 25 to 35 terms, with interaction models consistently outperforming additive models in both panels."
-forest_fda_res |>
+forested_fda_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   mutate(
@@ -767,7 +668,7 @@ Once the FDA-MARS model was fit to the training set, the result was `r nrow(fda_
 - No new term increases R<sup>2</sup>
 - Adding a term changes R<sup>2</sup> by less than 0.001.
 
-The last condition triggered the training procedure to stop at `r nrow(fda_coefs)` model terms instead of the `r forest_fda_best$num_terms`  that were requested. Of these terms, `r num_main` used a single predictor and `r num_int` were interaction terms. The categorical predictor (county) was used `r num_ind` times in both main effects and interactions. To give the reader a sense of what the linear regression model looks like, @tbl-fda-coefs shows the set of coefficients, the model terms, and split points.
+The last condition triggered the training procedure to stop at `r nrow(fda_coefs)` model terms instead of the `r forested_fda_best$num_terms`  that were requested. Of these terms, `r num_main` used a single predictor and `r num_int` were interaction terms. The categorical predictor (county) was used `r num_ind` times in both main effects and interactions. To give the reader a sense of what the linear regression model looks like, @tbl-fda-coefs shows the set of coefficients, the model terms, and split points.
 
 ::::::: columns
 ::: {.column width="10%"}
@@ -1008,76 +909,19 @@ Outside of preprocessing methods, the primary tuning parameters are the number o
 ```{r}
 #| label: forested-knn
 #| include: false
-#| cache: true
-knn_spec <-
-  nearest_neighbor(
-    neighbors = tune(),
-    dist_power = tune(),
-    weight_func = tune()
-  ) |>
-  set_mode("classification")
+# Tuned by R/model-knn.R in aml4td/forested_data
+results_load("forested_knn_res")
 
-encode_rec <-
-  recipe(class ~ ., data = forested_train) |>
-  step_predictor_best(
-    all_numeric_predictors(),
-    score = "imp_rf",
-    prop_terms = tune()
-  ) |>
-  step_lencode_mixed(county, outcome = "class") |>
-  step_orderNorm(all_numeric_predictors())
+knn_best_res <- show_best(forested_knn_res, metric = "brier_class")
 
-knn_wflow <- workflow(encode_rec, knn_spec)
-
-kern_vals <- c("rectangular", "triangular", "cos", "gaussian", "inv")
-
-knn_param <-
-  knn_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    neighbors = neighbors(c(2, 50)),
-    weight_func = weight_func(kern_vals)
-  )
-
-cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
-
-set.seed(872)
-forest_knn_res <-
-  knn_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 50,
-    param_info = knn_param,
-    metrics = cls_mtr,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      parallel_over = "everything"
-    )
-  )
-
-knn_best_res <- show_best(forest_knn_res, metric = "brier_class")
-
-forest_knn_mtr <-
-  forest_knn_res |>
-  collect_metrics(summarize = FALSE) |>
-  mutate(wflow_id = "knn") |>
-  relocate(wflow_id)
-
-forest_knn_best <- select_best(forest_knn_res, metric = "brier_class")
-forest_knn_best_roc <-
-  forest_knn_res |>
+forested_knn_best <- select_best(forested_knn_res, metric = "brier_class")
+forested_knn_best_roc <-
+  forested_knn_res |>
   collect_metrics() |>
-  inner_join(forest_knn_best |> dplyr::select(.config), by = ".config") |>
+  inner_join(forested_knn_best |> dplyr::select(.config), by = ".config") |>
   dplyr::filter(.metric == "roc_auc") |>
   pluck("mean") |>
   signif(digits = 3)
-
-forest_knn_pred <-
-  forest_knn_res |>
-  collect_predictions(parameters = forest_knn_best) |>
-  mutate(wflow_id = "knn") |>
-  relocate(wflow_id)
 ```
 
 How well does this technique work for the forestation data? To start, we used preprocessing that included the same  random forest importance filter as @sec-naive-bayes (and tuned the proportion of predictors retained). After that, an effect encoding was used for the county column, and then an orderNorm transformation was applied to all predictors to standardize them to the same units and potentially remove skewness. The model was tuned over the proportion of features retained (5% to 100%), the number of neighbors (two through fifty), the Minkowski degree parameter (between 0.1 and 2.0), and the kernel functions listed in @fig-weight-kernels. A total of fifty configurations were evaluated using resampling, and the Brier scores are shown in @fig-knn-cls-tune. 
@@ -1092,12 +936,11 @@ How well does this technique work for the forestation data? To start, we used pr
 #| fig-height: 3
 #| fig-cap: K-nearest neighbors tuning results for the forestation data.
 #| fig-alt: "Multi-panel tuning plot for K-nearest neighbors classification on forestation data. Panels show Brier score versus the number of neighbors, Minkowski distance parameter, proportion of predictors retained, and kernel function. Poor results occur with fewer than twenty neighbors. The distance parameter favors small values around 0.5. No single kernel function dominates."
-knn_best_res <- show_best(forest_knn_res, metric = "brier_class")
-autoplot(forest_knn_res, metric = "brier_class") +
+autoplot(forested_knn_res, metric = "brier_class") +
   labs(y = "Brier Score")
 ```
 
-Poor results occurred when there were fewer than twenty neighbors, and subsequently, the Brier scores remained consistently low. The distance parameter appeared to favor small values (around 0.5). There are no strong trends in terms of which kernel functions work best; Gaussian kernels appear to do well overall, but there are configurations that do well using any kernel. Numerically, the best results retained `r round(knn_best_res$prop_terms[1] * 100, 1)`% of the  predictors, used `r knn_best_res$neighbors[1]` neighbors, a Minkowski degree of `r signif(knn_best_res$dist_power[1], digits = 3)`, and a `r knn_best_res$weight_func[1] ` kernel function. In the figure above, we can see that there is a small increase in error when the entire predictor set is used. Otherwise, smaller feature sets are underfitting the data. The corresponding Brier score was `r signif(knn_best_res$mean[1], digits = 3)`, which is the smallest Brier score seen so far. The area under the ROC curve was also good, with a resampling estimate of `r forest_knn_best_roc`.
+Poor results occurred when there were fewer than twenty neighbors, and subsequently, the Brier scores remained consistently low. The distance parameter appeared to favor small values (around 0.5). There are no strong trends in terms of which kernel functions work best; Gaussian kernels appear to do well overall, but there are configurations that do well using any kernel. Numerically, the best results retained `r round(knn_best_res$prop_terms[1] * 100, 1)`% of the  predictors, used `r knn_best_res$neighbors[1]` neighbors, a Minkowski degree of `r signif(knn_best_res$dist_power[1], digits = 3)`, and a `r knn_best_res$weight_func[1] ` kernel function. In the figure above, we can see that there is a small increase in error when the entire predictor set is used. Otherwise, smaller feature sets are underfitting the data. The corresponding Brier score was `r signif(knn_best_res$mean[1], digits = 3)`, which is the smallest Brier score seen so far. The area under the ROC curve was also good, with a resampling estimate of `r forested_knn_best_roc`.
 
 `r r_comp("cls-nonlinear.html#sec-cls-knn")`
 
@@ -1210,59 +1053,10 @@ A Bayesian model was created using Gaussian priors to estimate the posterior dis
 ```{r}
 #| label: cls-nonlinear-compare
 #| include: false
-daemons(0)
 
-forest_knn_set_res <- as_workflow_set(
-  KNN = forest_knn_res |> butcher::butcher()
-)
-forest_nb_set_res <- as_workflow_set(
-  "naive Bayes" = forest_nb_res |> butcher::butcher()
-)
-forest_fda_set_res <- as_workflow_set(
-  "FDA" = forest_fda_res |> butcher::butcher()
-)
-
-load("../RData/forest_linear_res.Rdata")
-load("../RData/forest_glmnet_set_res.Rdata")
-load("../RData/forest_mlp_set_res.Rdata")
-load("../RData/forest_logistic_set_res.Rdata")
-
-all_sets <-
-  dplyr::bind_rows(
-    forest_fda_set_res,
-    forest_nb_set_res,
-    forest_knn_set_res,
-    forest_glmnet_set_res,
-    forest_logistic_set_res
-  )
-```
-
-```{r}
-#| label: cls-nonlinear-compare-bayes
-#| include: false
-#| cache: true
-set.seed(905)
-nlin_compare <- compare_models(all_sets, chains = 10, cores = 2, iter = 5000)
-nlin_compare
-
-nlin_best <- nlin_compare$model[is.na(nlin_compare$probability)]
-
-nlin_subset <-
-  nlin_compare |>
-  slice_min(median, by = c(class, engine)) |>
-  mutate(
-    model = as.character(model),
-    model = ifelse(
-      grepl("logistic_mle", model),
-      "Logistic (unpenalized)",
-      model
-    ),
-    model = ifelse(grepl("1L", model), "MLP (1 Layer)", model),
-    model = ifelse(grepl("2L", model), "MLP (2 Layers)", model),
-    model = gsub("glmnet", "Logistic (penalized)", model),
-    model = factor(model),
-    model = reorder(model, median)
-  )
+# Code in https://github.com/aml4td/forested_data/blob/main/R/compare-nonlinear.R
+results_load("forested_nonlinear_compare")
+nlin_best <- nonlinear_compare_res$model[which.min(nonlinear_compare_res$median)]
 ```
 
 While the `r nlin_best` model currently has the smallest Brier score, there is a cluster of models that have roughly the same Brier scores. This includes the logistic models from the previous chapter. Clearly, the naive Bayes model is not in the running for best model, not even through the lens of practical equivalence. 
@@ -1276,43 +1070,8 @@ While the `r nlin_best` model currently has the smallest Brier score, there is a
 #| fig-height: 3.5
 #| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in Brier scores of +/- 0.01 is practical."
 #| fig-alt: "Two-panel figure comparing forestation models. The left panel is a dot-and-whisker plot of Brier scores with 90% credible intervals for each model, ordered from best to worst. A cluster of models including logistic regression and MLP have similar low Brier scores, while naive Bayes performs notably worse. The right panel shows horizontal bars for the probability of practical equivalence to the best model."
-p_brier <-
-  nlin_subset |>
-  ggplot(aes(median, model)) +
-  geom_point() +
-  geom_errorbar(aes(xmin = lower, xmax = upper), width = 1 / 2) +
-  labs(y = NULL, x = "Brier Score") +
-  theme(
-    plot.margin = margin(t = 10, r = 2, b = 10, l = 10, unit = "pt")
-  )
 
-p_brier_diff <-
-  nlin_subset |>
-  ggplot(aes(pract_equiv, model)) +
-  geom_bar(stat = "identity", aes(fill = pract_equiv), show.legend = FALSE) +
-  labs(y = NULL, x = "Pr[Equiv]") +
-  scale_x_continuous(breaks = round((0:2) / 2, 2), limits = 0:1) +
-  scale_fill_viridis_c(direction = -1) +
-  theme(
-    axis.text.y = element_blank(),
-    axis.ticks.y = element_blank(),
-    plot.margin = margin(t = 10, r = 10, b = 10, l = 2, unit = "pt")
-  )
-
-p_brier + p_brier_diff + plot_layout(widths = c(4, 1))
+p_nonlinear_compare
 ```
 
 ## Chapter References {.unnumbered}
-
-```{r}
-#| label: cls-nonlinear-save
-#| include: false
-# save(
-#  forest_knn_res, forest_knn_best,
-#   file = "../RData/forested_knn.Rdata"
-# )
-
-save_if_missing(forest_knn_set_res)
-save_if_missing(forest_nb_set_res)
-save_if_missing(forest_fda_set_res)
-```
