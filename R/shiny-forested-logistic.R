@@ -64,7 +64,7 @@ ui <- page_fillable(
 
 server <- function(input, output) {
   load(url(
-    "https://raw.githubusercontent.com/aml4td/website/main/RData/forested_data.RData"
+    "https://raw.githubusercontent.com/aml4td/forested_data/main/processed-data/forested_data.RData"
   ))
 
   percip <-

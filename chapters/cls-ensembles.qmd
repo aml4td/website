@@ -10,9 +10,11 @@ knitr:
 #| label: cls-ensembles-setup
 #| include: false
 source("../R/_common.R")
+source("../R/results_functions.R")
 source("../R/_themes.R")
 source("../R/_themes_ggplot.R")
 source("../R/_themes_gt.R")
+source("../R/tree_functions.R")
 
 # ------------------------------------------------------------------------------
 # Required packages
@@ -28,10 +30,8 @@ library(gtExtras)
 library(lorax)
 library(bonsai)
 library(probably)
-library(tidyposterior)
 library(rules)
 library(paletteer)
-library(baguette)
 library(grid)
 
 # ------------------------------------------------------------------------------
@@ -42,56 +42,51 @@ set_options()
 daemons(parallel::detectCores())
 theme_set(thm_lt)
 
-source("../R/compare_models.R")
-
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
+results_load("forested_data")
 
 # ------------------------------------------------------------------------------
-# We do some extra work to determine things like the number of terminal nodes etc
-# an these can take terrible amounts of time to compute. For this reason, we
-# do the computations separately
+# Model results are fit by the R/model-*.R, R/demo-*.R, and
+# R/compare-ensembles.R scripts in aml4td/forested_data. These are loaded here
+# (and not in cached chunks) since knitr's cache doesn't see objects made by
+# assign().
 
-load("../RData/forest_cart_set_res.RData")
-load("../RData/forest_crf.RData")
-load("../RData/forest_c5.RData")
-load("../RData/forest_xgboost.RData")
-load("../RData/forest_lightgbm.RData")
-load("../RData/forest_catboost.RData")
-load("../RData/forest_rbe.RData")
-
-load("../RData/forest_logistic_set_res.Rdata")
-load("../RData/forest_glmnet_set_res.Rdata")
-load("../RData/forest_linear_res.Rdata")
-
-load("../RData/forest_fda_set_res.Rdata")
-load("../RData/forest_knn_set_res.Rdata")
-
-load("../RData/forest_mlp_set_res.Rdata")
-load("../RData/forest_autoint_set_res.Rdata")
-load("../RData/forest_saint_set_res.Rdata")
-load("../RData/forest_tabpfn_set_res.Rdata")
-load("../RData/forest_tabicl_set_res.Rdata")
-
-load("../RData/forest_cart_set_res.RData")
-load("../RData/forest_c5_set_res.RData")
-load("../RData/forest_cit_set_res.RData")
-load("../RData/forested_obl_set_res.RData")
-load("../RData/forest_c5rules_set_res.RData")
-
-load("../RData/c5_weights.RData")
-
-best_cart <- 
-  forest_cart_set_res$result[[1]] |> 
-  show_best(n = 1, metric = "brier_class") |> 
-  pluck("mean") |> 
-  signif(digits = 3)
+results_load("forested_cart_res")
+results_load("forested_cart_bag_res")
+results_load("forested_bag_complexity")
+results_load("forested_rf_res")
+results_load("forested_rf_obl_res")
+results_load("forested_ert_res")
+results_load("forested_crf_res")
+results_load("forested_bart_res")
+results_load("forested_c5_weights")
+# Note that forested_c5_res and forested_c5rules_res are the single tree and
+# rule set from the previous chapter; the boosted versions are:
+results_load("forested_c5_boost_res")
+results_load("forested_c5rules_boost_res")
+results_load("forested_xgb_res")
+results_load("forested_lgb_res")
+results_load("forested_ctb_res")
+results_load("forested_rbe_res")
+results_load("forested_ensembles_compare")
 
 # ------------------------------------------------------------------------------
 
 cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
+
+best_cart <-
+  forested_cart_res |>
+  show_best(n = 1, metric = "brier_class") |>
+  pluck("mean") |>
+  signif(digits = 3)
+
+best_bag <-
+  forested_cart_bag_res |>
+  show_best(n = 1, metric = "brier_class") |>
+  pluck("mean") |>
+  signif(digits = 3)
 ```
 
 While classification trees are interesting and flexible models, as we saw in the previous chapter, they often rank poorly in prediction. Two of the reasons are: 
@@ -105,40 +100,6 @@ We'll start with ensembles of independently generated trees (bagging and random 
 
 ## Bagging {#sec-cls-bag}
 
-```{r}
-#| label: forest-bag-cart
-#| include: false
-#| cache: true
-cart_bag_spec <-
-  bag_tree(mode = "classification") |>
-  set_engine("rpart", times = 50)
-
-set.seed(285)
-forest_cart_bag_res <-
-  cart_bag_spec |>
-  fit_resamples(
-    class ~ .,
-    resamples = forested_rs,
-    control = control_resamples(
-      save_pred = TRUE,
-      save_workflow = TRUE
-    ),
-    metrics = cls_mtr
-  )
-
-forest_cart_bag_best <- select_best(forest_cart_bag_res, metric = "brier_class")
-
-forest_cart_bag_pred <-
-  forest_cart_bag_res |>
-  collect_predictions(parameters = forest_cart_bag_best) |>
-  mutate(wflow_id = "Bagged CART") |>
-  relocate(wflow_id)
-
-forest_cart_bag_mtr_ex <-
-  forest_cart_bag_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
 Bagging, short for bootstrap aggregation, was first popularized by @breiman1996. The most commonly used definition of a bagged tree is a collection of decision trees grown to maximum size (i.e., unpruned with a small $n_{min}$) and trained on a bootstrap sample of the training set. If we create an ensemble of $T$ trees, we obtain a collection of $T$ predictions for each data point. The final prediction summarizes the collection. Most often the proportion of hard-class "votes" from each tree is used for probability estimates, although other estimators, such as the mean of the class probabilities, can also be used. 
 
 Using many trees solves the two issues mentioned above. The ensemble's overall model variance is much smaller than that of a single tree. The standard error of a binomial proportion measures how much we expect a sample proportion to vary from the true proportion across different random samples. If we average $T$ trees, the standard error of the predicted values decreases by $\sqrt{T}$. Because trees are highly flexible, they exhibit low model bias. Combined with lower ensemble variance, this results in a very low overall model error and, therefore, greater predictive power. 
@@ -148,70 +109,6 @@ In practice, combining $T$ predictions yields more granular predictions. To achi
 The key thing to realize about bagging is that it only improves high-variance models. Consider logistic regression, where the model estimates parameters using all training data points. Adding or removing rows from the training set, or jittering their values, has a relatively limited effect on predictions. This model has low variance, so averaging its predictions has little impact; we are averaging very similar values. Trees, by contrast, can produce very different splits and/or predictions when the training data are perturbed. 
 
 Why use very deep trees? The mechanics of bagging are designed to increase the diversity of the predicted values produced by each tree. Using a bootstrap sample, some training set samples are removed entirely, while others are replicated multiple times. This data perturbation encourages different trees. Using _unpruned_ and maximally grown trees is another technique to diversify predictions. We know that very large trees are more likely to overfit by overreacting to specific points in the training set. This is generally bad. However, in ensembles, we _want_ higher variance from diverse predictions. 
-
-```{r}
-#| label: cls-bagging-demo
-#| include: false
-#| cache: true
-extr_term_nodes <- function(x) {
-  require(tidymodels)
-  require(lorax)
-  bag_obj <-
-    x |>
-    extract_fit_engine()
-
-  num_nodes <-
-    bag_obj$model_df$model |>
-    purrr::map_int(
-      ~ .x |> extract_fit_engine() |> lorax::extract_rules() |> nrow()
-    ) |>
-    sum()
-
-  tibble::tibble(num_terminal_nodes = num_nodes)
-}
-
-bag_wflow <-
-  workflow(
-    class ~ .,
-    bag_tree(
-      min_n = tune(),
-      cost_complexity = tune(),
-      mode = "classification"
-    ) |>
-      set_engine("rpart", times = 50)
-  )
-
-bag_param <-
-  bag_wflow |>
-  extract_parameter_set_dials() |>
-  update(min_n = min_n(c(1, 100)))
-
-
-set.seed(8262)
-bag_res <-
-  bag_wflow |>
-  tune_grid(
-    resamples = forested_rs,
-    grid = 25,
-    param_info = bag_param,
-    control = control_grid(extract = extr_term_nodes)
-  )
-
-set.seed(8262)
-bag_default_res <-
-  workflow(
-    class ~ .,
-    bag_tree(mode = "classification") |>
-      set_engine("rpart", times = 50)
-  ) |>
-  fit_resamples(resamples = forested_rs)
-
-best_bag <- 
-  bag_default_res |> 
-  show_best(n = 1, metric = "brier_class") |> 
-  pluck("mean") |> 
-  signif(digits = 3)
-```
 
 To demonstrate, we used the forestation data to create bagged CART ensembles with a range of tuning parameter values to examine how tree complexity affects performance. A variety of bagged trees with 50 members, $\lambda \in [10^{-10}, 10^{-1}]$ and $n_{min} \in [1, 100]$ were resampled^[Where $\lambda$ is the cost-complexity parameter from @eq-cost-complexity.]. The figure shows results in which complexity was measured by the average number of terminal nodes within the ensemble. Clearly, simple (i.e., shallow) trees make poor ensembles. As we increase model complexity, performance improves rapidly before plateauing at low Brier scores. This was not a tuning exercise; we generally don't tune these models. This analysis shows that, in ensembles, maximum complexity equates to prediction diversity, which drives predictive performance. CITE PERFORMANCE for main model versus individual trees
 
@@ -225,7 +122,7 @@ To demonstrate, we used the forestation data to create bagged CART ensembles wit
 #| fig-cap: The relationship between tree complexity and performance for a bagged ensemble of 50 CART trees.
 #| warning: false
 #| message: false
-bag_res |>
+forested_bag_complexity_res |>
   collect_extracts() |>
   select(.config, .extracts) |>
   unnest(.extracts) |>
@@ -234,7 +131,7 @@ bag_res |>
     .by = c(.config)
   ) |>
   full_join(
-    collect_metrics(bag_res, type = "wide"),
+    collect_metrics(forested_bag_complexity_res, type = "wide"),
     by = join_by(.config)
   ) |>
   ggplot(aes(num_terminal_nodes / 50, brier_class)) +
@@ -253,119 +150,16 @@ Next we'll talk about a generalization of bagged trees: random forests.
 ## Random Forest {#sec-cls-rand-forest}
 
 ```{r}
-#| label: forest-rf-ranger
+#| label: forested-rf
 #| include: false
-#| cache: true
-rngr_spec <-
-  rand_forest(
-    mode = "classification",
-    mtry = tune(),
-    trees = 1000
-  )
+forested_rf_best <- select_best(forested_rf_res, metric = "brier_class")
 
-set.seed(526)
-forest_rngr_res <-
-  rngr_spec |>
-  tune_grid(
-    class ~ .,
-    resamples = forested_rs,
-    grid = tibble(mtry = 1:16),
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE
-    ),
-    metrics = cls_mtr
-  )
+forested_rf_pred <-
+  forested_rf_res |>
+  collect_predictions(parameters = forested_rf_best)
 
-forest_rngr_best <- select_best(forest_rngr_res, metric = "brier_class")
-
-forest_rngr_pred <-
-  forest_rngr_res |>
-  collect_predictions(parameters = forest_rngr_best)
-
-forest_rngr_mtr_ex <-
-  forest_rngr_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-rf-obl
-#| include: false
-#| cache: true
-rf_obl_spec <-
-  rand_forest(
-    mode = "classification",
-    mtry = tune(),
-    trees = 1000
-  ) |>
-  set_engine("aorsf")
-
-set.seed(545)
-forest_rf_obl_res <-
-  rf_obl_spec |>
-  tune_grid(
-    class ~ .,
-    resamples = forested_rs,
-    grid = 25,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE
-    ),
-    metrics = cls_mtr
-  )
-
-forest_rf_obl_best <- select_best(forest_rf_obl_res, metric = "brier_class")
-
-forest_rf_obl_pred <-
-  forest_rf_obl_res |>
-  collect_predictions(parameters = forest_rf_obl_best) |>
-  mutate(wflow_id = "Oblique Random Forest") |>
-  relocate(wflow_id)
-
-forest_rf_obl_mtr_ex <-
-  forest_rf_obl_pred |>
-  cls_mtr(class, estimate = .pred_class, .pred_Yes)
-```
-
-```{r}
-#| label: forest-rf-extra
-#| include: false
-#| cache: true
-ert_spec <-
-  rand_forest(
-    mode = "classification",
-    mtry = tune(),
-    trees = 1000
-  ) |>
-  set_engine(
-    "ranger",
-    splitrule = "extratrees",
-    replace = FALSE,
-    sample.fraction = 1
-  )
-
-set.seed(526)
-forest_ert_res <-
-  ert_spec |>
-  tune_grid(
-    class ~ .,
-    resamples = forested_rs,
-    grid = tibble(mtry = 1:16),
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE
-    ),
-    metrics = cls_mtr
-  )
-
-forest_ert_best <- select_best(forest_ert_res, metric = "brier_class")
-
-forest_ert_pred <-
-  forest_ert_res |>
-  collect_predictions(parameters = forest_ert_best)
-
-forest_ert_mtr_ex <-
-  forest_ert_pred |>
+forested_rf_pred_mtr <-
+  forested_rf_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
 ```
 
@@ -373,10 +167,10 @@ Canonically, this model is the same as a bagging ensemble, with one additional f
 
 Random forests include an integer tuning parameter commonly called $m_{try}$: at each split point in each tree, the model considers only a random subset of $m_{try}$  predictors as the split variable. This significantly influences the makeup of the trees since the best possible decision may not be possible. It is likely suboptimal and might very well be detrimental to the tree _at that stage_. However, from the ensemble's perspective, the trees are good enough to use and become less correlated with one another, promoting additional tree diversity. In the end, using $m_{try}$ usually improves the model's efficacy. 
 
-@fig-forest-splits shows several individual trees for the forestation data. Each panel fits an artificially small tree on these data and controls the random seed between plots. The blocks in the terminal nodes visualize the relative proportions of the classes from the training set for each rule. Trees (a) and (b) are standard CART fits that are trained on two different bootstrap samples. We can see that the structure is the same, but the split _values_ differ slightly. Tree (c) uses the same bootstrap samples as (a) but uses $m_{try} = 3$ instead of all predictors. We can see a completely different tree structure, with mostly different variables from the previous two trees. 
+@fig-forested-splits shows several individual trees for the forestation data. Each panel fits an artificially small tree on these data and controls the random seed between plots. The blocks in the terminal nodes visualize the relative proportions of the classes from the training set for each rule. Trees (a) and (b) are standard CART fits that are trained on two different bootstrap samples. We can see that the structure is the same, but the split _values_ differ slightly. Tree (c) uses the same bootstrap samples as (a) but uses $m_{try} = 3$ instead of all predictors. We can see a completely different tree structure, with mostly different variables from the previous two trees. 
 
 ```{r}
-#| label: fig-forest-splits
+#| label: fig-forested-splits
 #| echo: false
 #| warning: false
 #| fig-width: 17
@@ -454,7 +248,8 @@ p_full <-
     nudge_y = 0,
     linewidth = 0,
     parse = TRUE,
-    size = 5
+    size = 5,
+    shift = 0.65
   ) +
   geom_node_splitvar(
     fill = "white",
@@ -485,7 +280,8 @@ p_full_2 <-
     nudge_y = 0,
     linewidth = 0,
     parse = TRUE,
-    size = 5
+    size = 5,
+    shift = 0.65
   ) +
   geom_node_splitvar(
     fill = "white",
@@ -504,7 +300,7 @@ p_full_2 <-
       scale_fill_manual(values = c("#218239", "#d4ad42"))
     )
   ) +
-  labs(title = paste("(a) mtry = 16, tree", samp_tree)) +
+  labs(title = paste("(b) mtry = 16, tree", samp_tree)) +
   theme(plot.title = element_text(size = 25))
 
 p_mtry <-
@@ -516,7 +312,8 @@ p_mtry <-
     nudge_y = 0,
     linewidth = 0,
     parse = TRUE,
-    size = 5
+    size = 5,
+    shift = 0.65
   ) +
   geom_node_splitvar(
     fill = "white",
@@ -547,7 +344,8 @@ p_extra <-
     nudge_y = 0,
     linewidth = 0,
     parse = TRUE,
-    size = 5
+    size = 5,
+    shift = 0.65
   ) +
   geom_node_splitvar(
     fill = "white",
@@ -574,36 +372,34 @@ p_extra <-
 
 However, using $m_{try}$ has a few downsides. First, to ensure informative predictors have enough opportunities to be considered in the split, we have to drastically increase the number of trees in the ensemble. At a minimum, 500 trees are needed, but 1,000 to 2,000 are recommended for a reliable model. The second downside is that it somewhat compromises random forests' ability to perform automatic feature selection. Many uninformative predictors will be selected for a split. Fortunately, random forests pioneered the use of permutation importance, which we discuss in @sec-importance. The original software (and most implementations) use a default value of $m_{try} = \sqrt{p}$ for classification, where $p$ is the number of predictors. 
 
-For the forestation data, a random forest model was optimized over $m_{try}$ for all 16 possible values. Each ensemble consisted of 1,000 trees. The results are shown in @fig-forest-rf along with some variants of the model that will be discussed below. We can see a noticeable trend in $m_{try}$ for this model, resulting in an optimal value of $m_{try} = `r forest_rngr_best$mtry[1]`$. However, the y-axis shows that the range of possible results is extremely narrow. Almost any of these values would be suitable. This is quite often the pattern that we see for this model. We can see that $m_{try}$ has some effect: the best Brier score for this model was `r forest_rngr_mtr_ex$.estimate |> min() |> signif(digits = 3)` compared to the bagged tree's Brier score of `r best_bag`. This decrease is substantially less than the drop between a single tree and a bagged ensemble. 
+For the forestation data, a random forest model was optimized over $m_{try}$ for all 16 possible values. Each ensemble consisted of 1,000 trees. The results are shown in @fig-forested-rf along with some variants of the model that will be discussed below. We can see a noticeable trend in $m_{try}$ for this model, resulting in an optimal value of $m_{try} = `r forested_rf_best$mtry[1]`$. However, the y-axis shows that the range of possible results is extremely narrow. Almost any of these values would be suitable. This is quite often the pattern that we see for this model. We can see that $m_{try}$ has some effect: the best Brier score for this model was `r forested_rf_pred_mtr$.estimate |> min() |> signif(digits = 3)` compared to the bagged tree's Brier score of `r best_bag`. This decrease is substantially less than the drop between a single tree and a bagged ensemble. 
 
 ```{r}
-#| label: forest-rf-mtry
+#| label: forested-rf-mtry
 #| include: false
 rngr_mtr <-
-  forest_rngr_res |>
+  forested_rf_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   select(mtry, mean) |>
   mutate(Model = "Traditional")
 
 cfr_mtr <-
-  forest_crf_set_res |>
-  pluck("result") |>
-  pluck(1) |>
+  forested_crf_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   select(mtry, mean) |>
   mutate(Model = "Conditional Inference")
 
 rf_obl_mtr <-
-  forest_rf_obl_res |>
+  forested_rf_obl_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   select(mtry, mean) |>
   mutate(Model = "Oblique")
 
 rf_ert_mtr <-
-  forest_ert_res |>
+  forested_ert_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   select(mtry, mean) |>
@@ -614,15 +410,13 @@ rf_all_mtr <-
   bind_rows(rngr_mtr, cfr_mtr, rf_obl_mtr, rf_ert_mtr) |>
   mutate(Model = factor(Model, levels = rfs))
 rf_mtr_rng <- round(range(rf_all_mtr$mean), 3)
-forest_crf_best <-
-  forest_crf_set_res |>
-  pluck("result") |>
-  pluck(1) |>
+forested_crf_best <-
+  forested_crf_res |>
   select_best(metric = "brier_class")
 ```
 
 ```{r}
-#| label: fig-forest-rf
+#| label: fig-forested-rf
 #| echo: false
 #| fig-width: 6
 #| fig-height: 4
@@ -640,84 +434,27 @@ This robustness to tuning parameters reflects how low-maintenance random forest 
 
 As one would expect with such a popular model, there have been a multitude of other extensions and enhancements to the standard model. For example, there are also variations of this model for ordinal outcomes [@janitza2016random;@hornung2020ordinal]. Also, there are direct analogs to different single-tree methods described in the previous chapter. For example, instead of CART models, conditional inference trees [@hothorn2006unbiased] can be used as constituents of the ensemble. This offers some improvements, especially if you want to reduce bias in split selection. As will be described in a later chapter, random forests are a primary tool for assessing the importance of predictors to the outcome. Random forest variable importance methods are not perfect, but using conditional inference trees makes them more accurate because the model is not predisposed to select predictors based on how many unique values they contain. For comparison, we also tuned this approach over $m_{try}$. The available implementation is limited to categorical predictors with fewer than 24 splits, so an effect encoding preprocesser was used on the county predictor (for this model only). 
 
-@fig-forest-rf shows that, for these data, the conditional inference forest results are slightly worse than the CART ensemble but are most likely practically equivalent. In this case, $m_{try} = `r forest_crf_best$mtry[1]`$ was found to be optimal. 
+@fig-forested-rf shows that, for these data, the conditional inference forest results are slightly worse than the CART ensemble but are most likely practically equivalent. In this case, $m_{try} = `r forested_crf_best$mtry[1]`$ was found to be optimal. 
 
-Additionally, you can use oblique trees [@menze2011oblique;@jaeger2019oblique]. In this case, $m_{try}$ controls how many randomly selected predictors should make up the linear projection used for each split. This functional form likely has much lower variance than rectangular splits, so using it in a random forest model may not be as much of an upgrade as it is for traditional splits. Again, @fig-forest-rf shows these results for the implementation by @jaeger2022aorsf.  While slightly better than conditional inference trees in this analysis, they are minutely worse than traditional forests.  
+Additionally, you can use oblique trees [@menze2011oblique;@jaeger2019oblique]. In this case, $m_{try}$ controls how many randomly selected predictors should make up the linear projection used for each split. This functional form likely has much lower variance than rectangular splits, so using it in a random forest model may not be as much of an upgrade as it is for traditional splits. Again, @fig-forested-rf shows these results for the implementation by @jaeger2022aorsf.  While slightly better than conditional inference trees in this analysis, they are minutely worse than traditional forests.  
 
-Lastly, we should mention extremely randomized trees (a.k.a. "extratrees"). These make splits completely at random, using the original training set. Essentially, these are unsupervised split candidates: a randomly chosen predictor and a randomly chosen split point [@geurts2006extremely]. It considers $m_{try}$ random candidate splits and chooses the best one. This approach is much faster because it avoids an exhaustive search across predictors. @fig-forest-splits demonstrates the effect of this method in panel (d), where randomized splits were used with $m_{try} = 16$, resulting in 16 candidate splits evaluated for each node. The structure, predictors, and split values differ significantly from the previous trees.  
+Lastly, we should mention extremely randomized trees (a.k.a. "extratrees"). These make splits completely at random, using the original training set. Essentially, these are unsupervised split candidates: a randomly chosen predictor and a randomly chosen split point [@geurts2006extremely]. It considers $m_{try}$ random candidate splits and chooses the best one. This approach is much faster because it avoids an exhaustive search across predictors. @fig-forested-splits demonstrates the effect of this method in panel (d), where randomized splits were used with $m_{try} = 16$, resulting in 16 candidate splits evaluated for each node. The structure, predictors, and split values differ significantly from the previous trees.  
 
-@fig-forest-rf also shows the results of this model, which slightly edges out the traditional model but found $m_{try} = p$ to be optimal, so every predictor was a candidate at each split, but the split points were still random.
+@fig-forested-rf also shows the results of this model, which slightly edges out the traditional model but found $m_{try} = p$ to be optimal, so every predictor was a candidate at each split, but the split points were still random.
 
 ## Bayesian Additive Regression Trees {#sec-cls-bart}
 
 ```{r}
-#| label: forest-bart
+#| label: forested-bart
 #| include: false
-#| cache: true
-extract_bart <- function(x) {
-  require(tidymodels)
-  x <- extract_fit_engine(x)
-  trees <- dbarts::extract(x, "trees")
-  num_term_nodes <-
-    trees |>
-    dplyr::filter(var == -1) |>
-    dplyr::count(tree, sample) |>
-    dplyr::summarize(mean_num_term_node = mean(n)) |>
-    purrr::pluck(1)
-  nms <- colnames(x$varcount)
-  is_county <- grepl("county", nms)
-  num_used <- apply(x$varcount[, !is_county], 2, function(x) any(x > 0))
-  cat_used <- any(apply(x$varcount[, is_county], 2, function(x) any(x > 0)))
-  vars_used <- sum(c(num_used, cat_used))
-  tibble(num_term_nodes = num_term_nodes, num_vars_used = vars_used)
-}
+forested_bart_best <- select_best(forested_bart_res, metric = "brier_class")
 
-bart_spec <-
-  parsnip::bart(
-    mode = "classification",
-    trees = 100,
-    prior_terminal_node_coef = tune(),
-    prior_terminal_node_expo = tune(),
-    prior_outcome_range = tune()
-  ) |>
-  set_engine("dbarts", keepevery = 10, nskip = 5000L, keeptrees = TRUE)
+forested_bart_pred <-
+  forested_bart_res |>
+  collect_predictions(parameters = forested_bart_best)
 
-bart_wflow <- workflow(class ~ ., bart_spec)
-
-bart_param <-
-  bart_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    prior_outcome_range = prior_outcome_range(c(0.5, 5)),
-    prior_terminal_node_coef = prior_terminal_node_coef(c(0.1, 1))
-  )
-
-set.seed(637)
-forest_bart_res <-
-  bart_spec |>
-  tune_grid(
-    class ~ .,
-    resamples = forested_rs,
-    grid = 25,
-    param_info = bart_param,
-    control = control_grid(
-      save_pred = TRUE,
-      save_workflow = TRUE,
-      extract = extract_bart
-    ),
-    metrics = cls_mtr
-  )
-
-forest_bart_best <- select_best(forest_bart_res, metric = "brier_class")
-
-forest_bart_pred <-
-  forest_bart_res |>
-  collect_predictions(parameters = forest_bart_best) |>
-  mutate(wflow_id = "BART") |>
-  relocate(wflow_id)
-
-forest_bart_mtr_ex <-
-  forest_bart_pred |>
+forested_bart_pred_mtr <-
+  forested_bart_pred |>
   cls_mtr(class, estimate = .pred_class, .pred_Yes)
 ```
 
@@ -854,10 +591,10 @@ The steps 3 and 5 in the MCMC process for individual trees are more conventional
 
 We sample the priors for hundreds (or thousands) of iterations. If we believe that the process has converged, we generate our final set of $T$ trees for the ensemble. 
 
-To demonstrate, a BART model was tuned over $\alpha$ and $\beta$ from @eq-bart-depth-prior as well as the $\kappa_2$ value in $\sigma_\theta$. The model specification used $T$ = 100, 1,000 warm-up iterations, and retained every 10 pulls from the posterior distribution. The implementation required converting the categorical predictor to indicator variables before model training. @fig-forest-bart shows how the tuning parameters relate to the Brier score. A panel also shows the average number of terminal nodes produced within each tree. The $\alpha$ parameter performed better when close to its upper range, consistent with the parameter's default value ($\alpha$). The exponent ($\beta$) showed little signal for these data. The $\kappa_2$ multiplier parameter had a strong effect, with larger values associated with worse performance. The final panel shows that more terminal nodes were better (as a consequence of the depth parameters). 
+To demonstrate, a BART model was tuned over $\alpha$ and $\beta$ from @eq-bart-depth-prior as well as the $\kappa_2$ value in $\sigma_\theta$. The model specification used $T$ = 100, 1,000 warm-up iterations, and retained every 10 pulls from the posterior distribution. The implementation required converting the categorical predictor to indicator variables before model training. @fig-forested-bart shows how the tuning parameters relate to the Brier score. A panel also shows the average number of terminal nodes produced within each tree. The $\alpha$ parameter performed better when close to its upper range, consistent with the parameter's default value ($\alpha$). The exponent ($\beta$) showed little signal for these data. The $\kappa_2$ multiplier parameter had a strong effect, with larger values associated with worse performance. The final panel shows that more terminal nodes were better (as a consequence of the depth parameters). 
 
 ```{r}
-#| label: fig-forest-bart
+#| label: fig-forested-bart
 #| echo: false
 #| out-width: 80%
 #| fig-width: 7
@@ -877,7 +614,7 @@ param_cols <- c(
   "Range Multiplier"
 )
 
-forest_bart_res |>
+forested_bart_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -885,7 +622,7 @@ forest_bart_res |>
     .by = c(.config)
   ) |>
   full_join(
-    forest_bart_res |>
+    forested_bart_res |>
       collect_metrics(type = "wide"),
     by = ".config"
   ) |>
@@ -913,7 +650,7 @@ forest_bart_res |>
   scale_color_manual(values = c("#BE3428FF", "black"))
 ```
 
-In the end, the chosen parameter candidates were $\alpha$ = `r round(forest_bart_best$prior_terminal_node_coef, 2)`, $\beta$ = `r round(forest_bart_best$prior_terminal_node_expo, 2)`, and $\kappa_2 = `r round(forest_bart_best$prior_outcome_range, 2)`$ with a corresponding Brier score was `r round(forest_bart_mtr_ex$.estimate[forest_bart_mtr_ex$.metric == "brier_class"], 3)`.
+In the end, the chosen parameter candidates were $\alpha$ = `r round(forested_bart_best$prior_terminal_node_coef, 2)`, $\beta$ = `r round(forested_bart_best$prior_terminal_node_expo, 2)`, and $\kappa_2 = `r round(forested_bart_best$prior_outcome_range, 2)`$ with a corresponding Brier score was `r round(forested_bart_pred_mtr$.estimate[forested_bart_pred_mtr$.metric == "brier_class"], 3)`.
 
 ## Boosting {#sec-cls-boosting}
 
@@ -1022,7 +759,7 @@ The weighted votes give greater weight to trees with the highest confidence valu
 TODO: show how weighs change over time
 
 ```{r}
-#| label: fig-forest-c5-boost
+#| label: fig-forested-c5-boost
 #| echo: false
 #| out-width: 80%
 #| fig-width: 7
@@ -1033,7 +770,7 @@ c5_ord <- c("Trees", "Minimal Node Size", "# Terminal Nodes (log-10)", "Mean Rul
 param_cols <- c("Trees", "Minimal Node Size")
 
 
-forest_c5_res |>
+forested_c5_boost_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -1042,7 +779,7 @@ forest_c5_res |>
     .by = c(.config)
   ) |>
   full_join(
-    forest_c5_res |>
+    forested_c5_boost_res |>
       collect_metrics(type = "wide"),
     by = ".config"
   ) |>
@@ -1284,7 +1021,7 @@ marginal_boost_plot <- function(x, num_row = NULL, point_size = 2) {
   for (prm in param_cols) {
     pobj <- pset$object[[which(pset$id == prm)]]
     lab <- tune:::get_param_label(pset, prm)
-    if (identical(lab, min_n()$label) & eng == "xgboost") {
+    if (identical(lab, min_n()$label) && eng %in% c("xgboost", "xgboost3")) {
       lab <- "Minimum Hessian Weight"
     }
     if (!is.null(pobj$trans)) {
@@ -1327,9 +1064,14 @@ marginal_boost_plot <- function(x, num_row = NULL, point_size = 2) {
     scale_color_manual(values = c("#BE3428FF", "black"))
 }
 
-trees_xgb <- actual_trees(forest_xgb_res)
-trees_lgb <- actual_trees(forest_lgb_res)
-trees_ctb <- actual_trees(forest_ctb_res)
+trees_xgb <- actual_trees(forested_xgb_res)
+trees_lgb <- actual_trees(forested_lgb_res)
+trees_ctb <- actual_trees(forested_ctb_res)
+
+forested_xgb_best <- select_best(forested_xgb_res, metric = "brier_class")
+forested_lgb_best <- select_best(forested_lgb_res, metric = "brier_class")
+forested_ctb_best <- select_best(forested_ctb_res, metric = "brier_class")
+forested_rbe_best <- select_best(forested_rbe_res, metric = "brier_class")
 ```
 
 Now, let's go into detail for the three most popular boosting methods. Like foundational neural networks, our description here is mostly informed by interrogating the source code. While the original scholarship is very helpful, some of the ideas and methods in those papers are less important now, and ongoing updates have steered implementations in different directions.  
@@ -1394,7 +1136,7 @@ To apply this model to the forestation data, a maximum of `r trees_xgb$max_trees
 #| label: xgb-param-list
 #| echo: false
 #| results: asis
-forest_xgb_res |>
+forested_xgb_res |>
   .get_tune_parameters() |>
   as_tibble() |>
   mutate(
@@ -1427,22 +1169,22 @@ forest_xgb_res |>
   cat(sep = "\n")
 ```
 
-@fig-forest-xgb shows the results, including the average number of terminal nodes and the average rule length. Small values of $m_{try}$ appear to be problematic, and the data preferred small values of $H_{min}$ and fairly deep trees. The other parameters did not show significant patterns. Surprisingly, the learning rate did not appear to drive performance, which it often does. Also, there is no evidence of a trend between the Brier score and the overall number of terminal nodes, but trees with longer average rule lengths appear preferable. 
+@fig-forested-xgb shows the results, including the average number of terminal nodes and the average rule length. Small values of $m_{try}$ appear to be problematic, and the data preferred small values of $H_{min}$ and fairly deep trees. The other parameters did not show significant patterns. Surprisingly, the learning rate did not appear to drive performance, which it often does. Also, there is no evidence of a trend between the Brier score and the overall number of terminal nodes, but trees with longer average rule lengths appear preferable. 
 
 ```{r}
-#| label: fig-forest-xgb
+#| label: fig-forested-xgb
 #| echo: false
 #| out-width: 100%
 #| fig-width: 10
 #| fig-height: 7
 #| fig-cap: "Tuning results for XGBoost. The two rightmost panels show the average number of terminal nodes in the ensemble as well as the number of terms in the rules leading to the terminal nodes."
 # fmt: skip
-marginal_boost_plot(forest_xgb_res)
+marginal_boost_plot(forested_xgb_res)
 ```
 
 Did the models stop early after 5 iterations of poor validation set results? Of the `r trees_xgb$num_models` that were evaluated, the average number of trees in the ensemble was `r trees_xgb$num_members` (out of a maximum of `r trees_xgb$max_trees`), with `r trees_xgb$early`% of the models finishing early. 
 
-In the end, the best candidate used $H_{min} = `r forest_xgb_best$min_n`$, a depth of `r forest_xgb_best$tree_depth`, `r forest_xgb_best$mtry` features selected at random for each split, a learning rate of 10<sup>`r fmt(log10(forest_xgb_best$learn_rate))`</sup>, along with L<sub>1</sub> and L<sub>2</sub>, penalties of `r fmt(forest_xgb_best$alpha)` and `r fmt(forest_xgb_best$lambda)`, respectively. 
+In the end, the best candidate used $H_{min} = `r forested_xgb_best$min_n`$, a depth of `r forested_xgb_best$tree_depth`, `r forested_xgb_best$mtry` features selected at random for each split, a learning rate of 10<sup>`r fmt(log10(forested_xgb_best$learn_rate))`</sup>, along with L<sub>1</sub> and L<sub>2</sub>, penalties of `r fmt(forested_xgb_best$alpha)` and `r fmt(forested_xgb_best$lambda)`, respectively. 
 
 #### LightGBM {#sec-cls-lgb}
 
@@ -1495,7 +1237,7 @@ For tuning LightGBM, we used a grid of 25 candidates generated from a space-fill
 #| label: lgb-param-list
 #| echo: false
 #| results: asis
-forest_lgb_res |>
+forested_lgb_res |>
   .get_tune_parameters() |>
   as_tibble() |>
   mutate(
@@ -1527,19 +1269,19 @@ forest_lgb_res |>
   cat(sep = "\n")
 ```
 
-The previous XGBoost strategy was used to determine the number of trees. For LightGBM, `r trees_lgb$early`%  of models terminated early, using `r trees_lgb$num_members` trees (on average). @fig-forest-lgb shows the tuning results. 
+The previous XGBoost strategy was used to determine the number of trees. For LightGBM, `r trees_lgb$early`%  of models terminated early, using `r trees_lgb$num_members` trees (on average). @fig-forested-lgb shows the tuning results. 
 
 ```{r}
-#| label: fig-forest-lgb
+#| label: fig-forested-lgb
 #| echo: false
 #| out-width: 100%
 #| fig-width: 10
 #| fig-height: 7
 #| fig-cap: "Tuning results for LightGBM. The panel on the right reflects the average number of terminal nodes in the ensemble for different tuning parameter candidates."
-marginal_boost_plot(forest_lgb_res)
+marginal_boost_plot(forested_lgb_res)
 ```
 
-The results show small performance improvements as $m_{try}$ and the number of leaves increase. The learning rate indicates a middle region of good performance, with the extremes of the range resulting in large Brier scores (for this model). Neither penalty appears to affect performance for these data. The smallest Brier score corresponded to a candidate with $m_{try} = `r forest_lgb_best$mtry`$, $n_{min} = `r forest_lgb_best$min_n`$, `r forest_lgb_best$max_leaves` leaves per tree, a learning rate of 10<sup>`r fmt(log10(forest_lgb_best$learn_rate), digits = 2)`</sup>, L<sub>1</sub> = 10<sup>`r fmt(log10(forest_lgb_best$lambda_l1), digits = 2)`</sup>, and  L<sub>2</sub> = 10<sup>`r fmt(log10(forest_lgb_best$lambda_l2 ), digits = 2)`</sup>. 
+The results show small performance improvements as $m_{try}$ and the number of leaves increase. The learning rate indicates a middle region of good performance, with the extremes of the range resulting in large Brier scores (for this model). Neither penalty appears to affect performance for these data. The smallest Brier score corresponded to a candidate with $m_{try} = `r forested_lgb_best$mtry`$, $n_{min} = `r forested_lgb_best$min_n`$, `r forested_lgb_best$max_leaves` leaves per tree, a learning rate of 10<sup>`r fmt(log10(forested_lgb_best$learn_rate), digits = 2)`</sup>, L<sub>1</sub> = 10<sup>`r fmt(log10(forested_lgb_best$lambda_l1), digits = 2)`</sup>, and  L<sub>2</sub> = 10<sup>`r fmt(log10(forested_lgb_best$lambda_l2 ), digits = 2)`</sup>. 
 
 #### CatBoost {#sec-cls-ctb}
 
@@ -1627,7 +1369,7 @@ To predict forestation, the model was tuned over:
 #| label: ctb-param-list
 #| echo: false
 #| results: asis
-forest_ctb_res |>
+forested_ctb_res |>
   .get_tune_parameters() |>
   as_tibble() |>
   mutate(
@@ -1659,19 +1401,19 @@ forest_ctb_res |>
   cat(sep = "\n")
 ```
 
-Each ensemble contained a maximum of `r trees_ctb$max_trees` trees but monitored performance for early stopping. @fig-forest-ctb contains the results. The number of rule terms is not shown since it is directly proportional to the number of terminal nodes. 
+Each ensemble contained a maximum of `r trees_ctb$max_trees` trees but monitored performance for early stopping. @fig-forested-ctb contains the results. The number of rule terms is not shown since it is directly proportional to the number of terminal nodes. 
 
 ```{r}
-#| label: fig-forest-ctb
+#| label: fig-forested-ctb
 #| echo: false
 #| out-width: 100%
 #| fig-width: 10
 #| fig-height: 5
 #| fig-cap: "Tuning results for CatBoost. The panel on the right reflects the average number of terminal nodes in the ensemble for different tuning parameter candidates."
-marginal_boost_plot(forest_ctb_res)
+marginal_boost_plot(forested_ctb_res)
 ```
 
-The numerically best settings used $m_{try} = `r forest_ctb_best$mtry`$ (which translates to `r ceiling(forest_ctb_best$mtry * (ncol(forested_train) - 1))` predictors), a $\lambda_2$ value of 10<sup>`r fmt(log10(forest_ctb_best$l2_leaf_reg), digits = 2)`</sup>, a tree depth of `r forest_ctb_best$tree_depth`, and a learning rate of 10<sup>`r fmt(log10(forest_ctb_best$learn_rate), digits = 2)`</sup>. Across the candidates, `r trees_ctb$early`% triggered early stopping, and the average number of trees in the ensemble was `r trees_ctb$num_members`. 
+The numerically best settings used $m_{try} = `r forested_ctb_best$mtry`$ (which translates to `r ceiling(forested_ctb_best$mtry * (ncol(forested_train) - 1))` predictors), a $\lambda_2$ value of 10<sup>`r fmt(log10(forested_ctb_best$l2_leaf_reg), digits = 2)`</sup>, a tree depth of `r forested_ctb_best$tree_depth`, and a learning rate of 10<sup>`r fmt(log10(forested_ctb_best$learn_rate), digits = 2)`</sup>. Across the candidates, `r trees_ctb$early`% triggered early stopping, and the average number of trees in the ensemble was `r trees_ctb$num_members`. 
 
 #### Comparisons {#sec-cls-boost-compare}
 
@@ -1703,7 +1445,7 @@ This table highlights the similarities between XGBoost and LightGBM, as well as 
 ### C5.0 Rules {#sec-cls-c50-rules}
 
 ```{r}
-#| label: fig-forest-c5-rule-boost
+#| label: fig-forested-c5-rule-boost
 #| echo: false
 #| out-width: 80%
 #| fig-width: 8
@@ -1711,7 +1453,7 @@ This table highlights the similarities between XGBoost and LightGBM, as well as 
 #| fig-cap: "Tuning results for boosted C5.0 rule sets. The panel on the right reflects the average number of terminal nodes in the ensemble for different tuning parameter candidates."
 param_cols <- c("Trees", "Minimal Node Size")
 
-forest_c5rules_res |>
+forested_c5rules_boost_res |>
   collect_extracts() |>
   unnest(.extracts) |>
   summarize(
@@ -1720,7 +1462,7 @@ forest_c5rules_res |>
     .by = c(.config)
   ) |>
   full_join(
-    forest_c5rules_res |>
+    forested_c5rules_boost_res |>
       collect_metrics(type = "wide"),
     by = ".config"
   ) |>
@@ -1769,7 +1511,7 @@ For each of the three modern boosting models, the following parameters were opti
 #| results: asis
 
 rbe_mtr <- 
-  forest_rbe_res |> 
+  forested_rbe_res |> 
   collect_metrics() |> 
   filter(.metric == "brier_class")
 
@@ -1783,12 +1525,12 @@ sfd_size <-
   nrow()
 
 submod_size <- 
-  forest_rbe_res |> 
+  forested_rbe_res |> 
   collect_metrics() |> 
   count(penalty) |> 
   nrow()
 
-forest_rbe_res |>
+forested_rbe_res |>
   .get_tune_parameters() |>
   as_tibble() |>
   filter(id != "method") |> 
@@ -1825,10 +1567,10 @@ The number of trees for each was fixed at 50.
 
 For this model, the boosting parameters generate the rules, and a regularized model then selects which rules to include. When we tune this model, we'd like to decouple rule generation from feature selection so we don't generate a lot of redundant computation. The glmnet penalization approach computes model parameters across all possible penalties at once. For efficiency, we create a hybrid grid that has a space-filling design for the boosting parameters (with `r sfd_size` candidates) and is crossed with a regular grid containing `r submod_size * 3` candidates: `r submod_size` values of the regularization penalty and a parameter for which boosting model should be used (e.g., XGBoost, etc.). This means that we _evaluate_ `r can_size` candidates, but we only train `r can_size / submod_size` models (per resample). 
 
-The results are in @fig-forest-rulefit where there is a different row for each of the boosting models. Post-training, we also computed the mean number of model terms (after regularization) and the mean rule size. In general, the $m_{try}$ parameter had little effect, although CatBoost did not like extremely small values. The Brier scores appear to decrease as depth moves from one to three splits, then increase after that. The learning rate did not appear to affect performance in any significant way. The L<sub>1</sub> penalization parameter showed a strong trend: large values removed too many rules, and small values did not remove enough. The best values were between 0.01 and 0.001. In the end, the best configuration used  `r forest_rbe_best$method` with $m_{try} = `r round(forest_rbe_best$mtry[1], 2)`$, a tree depth of `r forest_rbe_best$tree_depth[1]`, a learning rate of 10<sup>`r fmt(log10(forest_rbe_best$learn_rate), digits = 3)`</sup>, and a penalty of L<sub>1</sub> penalty of `r fmt(forest_rbe_best$penalty)`.  
+The results are in @fig-forested-rulefit where there is a different row for each of the boosting models. Post-training, we also computed the mean number of model terms (after regularization) and the mean rule size. In general, the $m_{try}$ parameter had little effect, although CatBoost did not like extremely small values. The Brier scores appear to decrease as depth moves from one to three splits, then increase after that. The learning rate did not appear to affect performance in any significant way. The L<sub>1</sub> penalization parameter showed a strong trend: large values removed too many rules, and small values did not remove enough. The best values were between 0.01 and 0.001. In the end, the best configuration used  `r forested_rbe_best$method` with $m_{try} = `r round(forested_rbe_best$mtry[1], 2)`$, a tree depth of `r forested_rbe_best$tree_depth[1]`, a learning rate of 10<sup>`r fmt(log10(forested_rbe_best$learn_rate), digits = 3)`</sup>, and a penalty of L<sub>1</sub> penalty of `r fmt(forested_rbe_best$penalty)`.  
 
 ```{r}
-#| label: fig-forest-rulefit
+#| label: fig-forested-rulefit
 #| echo: false
 #| out-width: 100%
 #| fig-width: 11
@@ -1846,7 +1588,7 @@ rbe_ord <-
   )
 param_cols <- rbe_ord[1:4]
 
-forest_rbe_res |>
+forested_rbe_res |>
   collect_extracts() |>
   select(-penalty) |>
   unnest(.extracts) |>
@@ -1856,7 +1598,7 @@ forest_rbe_res |>
     .by = c(mtry, tree_depth, learn_rate, penalty, method)
   ) |>
   full_join(
-    forest_rbe_res |>
+    forested_rbe_res |>
       collect_metrics(type = "wide"),
     by = join_by(mtry, tree_depth, learn_rate, penalty, method)
   ) |>
@@ -1903,87 +1645,10 @@ Looking at the two columns on the right-hand side, the number of model coefficie
 ```{r}
 #| label: cls-ensemble-compare
 #| include: false
-
-forest_ensemble_set_res <-
-  as_workflow_set(
-    Bagged_CART = forest_cart_bag_res |> butcher::butcher(),
-    RF = forest_rngr_res |> butcher::butcher(),
-    `RF (ERT)` = forest_ert_res |> butcher::butcher(),
-    `RF (Oblique)` = forest_rf_obl_res |> butcher::butcher(),
-    Boost_C5.0 = forest_c5_res |> butcher::butcher(),
-    `Boost_C5.0 Rules` = forest_c5rules_res |> butcher::butcher(),
-    XGBoost = forest_xgb_res |> butcher::butcher(),
-    LightGBM = forest_lgb_res |> butcher::butcher(),
-    BART = forest_bart_res |> butcher::butcher(),
-    RuleFit = forest_rbe_res |> butcher::butcher()
-  )
-
-all_sets <-
-  dplyr::bind_rows(
-    forest_fda_set_res,
-    forest_knn_set_res,
-    forest_glmnet_set_res,
-    forest_logistic_set_res,
-    forest_mlp_set_res,
-    forest_tabpfn_set_res,
-    forest_tabicl_set_res,
-    forest_autoint_set_res,
-    forest_saint_set_res,
-    forested_obl_set_res,
-    forest_cart_set_res,
-    forest_c5_set_res,
-    forest_c5rules_set_res,
-    forest_cit_set_res,
-    forest_crf_set_res,
-    forest_ensemble_set_res,
-    forest_ctb_set_res
-  )
-```
-
-```{r}
-#| label: cls-ensemble-compare-bayes
-#| include: false
-#| cache: false
-set.seed(905)
-ensemble_compare <- compare_models(
-  all_sets,
-  chains = 10,
-  cores = 10,
-  iter = 5000
-)
-
-ensemble_best <- ensemble_compare$model[is.na(ensemble_compare$probability)]
-
-ensemble_subset <-
-  ensemble_compare |>
-  mutate(
-    # To get results for traditional and randomized RF
-    engine = if_else(grepl("ERT", model), "extratrees", engine)
-  ) |>
-  slice_min(median, by = c(class, engine)) |>
-  mutate(
-    model = as.character(model),
-    model = ifelse(grepl("basic_", model), "Oblique Tree", model),
-    model = ifelse(
-      grepl("logistic_mle", model),
-      "Logistic (unpenalized)",
-      model
-    ),
-    model = ifelse(grepl("1L", model), "MLP (1 Layer)", model),
-    model = ifelse(grepl("2L", model), "MLP (2 Layers)", model),
-    model = gsub("glmnet", "Logistic (penalized)", model),
-    model = ifelse(grepl("basic_", model), "Oblique Tree", model),
-    model = ifelse(grepl("tab_pfn", model), "TabPFN", model),
-    model = ifelse(grepl("autoint", model), "AutoInt", model),
-    model = gsub("_", " ", model),
-    model = factor(model),
-    model = reorder(model, median)
-  )
-
-ensemble_best_brier <- round(
-  ensemble_subset$median[ensemble_subset$model == ensemble_best],
-  3
-)
+# Code in https://github.com/aml4td/forested_data/blob/main/R/compare-ensembles.R
+ensemble_best_row <- which.min(ensemble_compare_res$median)
+ensemble_best <- as.character(ensemble_compare_res$model[ensemble_best_row])
+ensemble_best_brier <- signif(ensemble_compare_res$median[ensemble_best_row], 3)
 ```
 
 How well do these models perform relative to previously discussed techniques?  @fig-cls-ensemble-compare visualizes the Brier score results across models. The Bayesian methods in @sec-compare-resample-bayes were used to estimate the probability distributions for the best candidates of each model. The intervals show the 0.05, 0.50, and 0.95 quantiles. Currently, the `r ensemble_best` model has the smallest Brier score with a Bayesian point estimate of `r ensemble_best_brier`.
@@ -1997,36 +1662,8 @@ How well do these models perform relative to previously discussed techniques?  @
 #| fig-height: 5
 #| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in Brier scores of +/- 0.01 is practical."
 #| fig-alt: "Two-panel figure comparing all forestation models discussed so far. The left panel is a dot-and-whisker plot of Brier scores with 90% credible intervals, ordered from best to worst. Tree-based models cluster at higher Brier scores than the leading models. The right panel shows horizontal bars for the probability of practical equivalence, indicating that single tree models have virtually no chance of matching the currently best-performing models."
-p_brier <-
-  ensemble_subset |>
-  ggplot(aes(median, model)) +
-  geom_point() +
-  geom_errorbar(aes(xmin = lower, xmax = upper), width = 1 / 2) +
-  labs(y = NULL, x = "Brier Score") +
-  theme(
-    plot.margin = margin(t = 10, r = 2, b = 10, l = 10, unit = "pt")
-  )
-
-p_brier_diff <-
-  ensemble_subset |>
-  ggplot(aes(pract_equiv, model)) +
-  geom_bar(stat = "identity", aes(fill = pract_equiv), show.legend = FALSE) +
-  labs(y = NULL, x = "Pr[Equiv]") +
-  scale_x_continuous(breaks = round((0:2) / 2, 2), limits = 0:1) +
-  scale_fill_viridis_c(direction = -1) +
-  theme(
-    axis.text.y = element_blank(),
-    axis.ticks.y = element_blank(),
-    plot.margin = margin(t = 10, r = 10, b = 10, l = 2, unit = "pt")
-  )
-
-p_brier + p_brier_diff + plot_layout(widths = c(4, 1))
+p_ensemble_compare
 ```
 
 ## Chapter References {.unnumbered}
 
-```{r}
-#| label: cls-ensemble-results
-#| include: false
-save_if_missing(forest_ensemble_set_res)
-```
