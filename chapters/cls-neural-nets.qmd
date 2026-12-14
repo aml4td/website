@@ -1330,45 +1330,60 @@ A residual network, shown on the right-hand side of @eq-resid-net, takes the fea
 
  By adding the previous embeddings to  the block's output reframes the learning problem: rather than specifying the next representation, each block only needs to estimate how much the new representation should differ from the previous one, $f_i(\boldsymbol{H}_{i-1}) = \boldsymbol{H}_i - \boldsymbol{H}_{i-1}$, the _residual_ which gives this approach its name.
 
-This reparameterization makes training easier, especially for models with many layers. Early practitioners assumed that performance could be increased simply by adding more layers, but this turned out not to be the case. @he2016deep showed that, paradoxically, large models saw both training and test error increase as the number of layers increased. This degradation isn't believed to be related to overfitting, but from the way gradients flow through the system during optimization.  Residual connections address this by giving gradients a direct path back through the network: for layer $i$, the gradient is $f_i'(\boldsymbol{H}_{i-1}) + I$. If we add too much capacity to the model (e.g., more layers), it can simply estimate zero for the residual. Also, the extra term $I$ in the gradient prevents them from becoming too small across the network, even if $f_i'(\boldsymbol{H}_{i-1})$ has elements that are approximately zero. We'll describe other potential benefits to this model towards the end of this section. 
+This reparameterization makes training easier, especially for models with many layers. Early practitioners assumed that performance could be increased simply by adding more layers, but this turned out not to be the case. @he2016deep showed that, paradoxically, large models saw both training and test error increase as the number of layers increased. This degradation isn't believed to be related to overfitting, but from the way gradients flow through the system during optimization.  Residual connections address this by giving gradients a direct path back through the network: for layer $i$, the gradient is $f_i'(\boldsymbol{H}_{i-1}) + I$ since the skip path adds $\boldsymbol{H}_{i-1}$ without changing it. If we add too much capacity to the model (e.g., more layers), it can simply estimate zero for the residual, and the block returns its input. Also, the extra term $I$ in the gradient prevents them from becoming too small across the network, even if $f_i'(\boldsymbol{H}_{i-1})$ has elements that are approximately zero. We'll describe other potential benefits to this model towards the end of this section. 
 
 @he2016deep is generally credited for the ResNet model. It showed significant improvements for convolutional neural networks for image analysis.  For tabular data, we'll focus on the formulation in Section 3.2 of @gorishniy2021revisiting. With this model, we'll refer to the elements being added as the "skip path" and the other components (e.g., nonlinear activation) as the "main path". 
 
-Let's get back to the particulars. Our equations on the right-hand side of @eq-resid-net are unrealistic, as they assume the embedding dimension remains the same size as the predictor dimension throughout the network. Once we loosen that constraint, additional considerations are required to align the dimensions
+Let's get back to the particulars. Our equations in @eq-resid-net are unrealistic, as they assume the embedding dimension remains the same size as the predictor dimension throughout the network. Once we loosen that constraint, additional considerations are required to align the dimensions.
 
-Suppose we begin with $p=2$ predictors within $\boldsymbol{x}$. Suppose we use a "bottleneck" architecture in which the hidden layers have output dimensions (10, 3, 10). If $\boldsymbol{H}_1$ is (10 × 1) and $\boldsymbol{x}$ is (2 × 1), how can we add those to one another?
+Suppose we begin with $p=2$ predictors within $\boldsymbol{x}$ and want hidden layers with 10 units. If the output of the first block is (10 × 1) and $\boldsymbol{x}$ is (2 × 1), how can we add those to one another?
 
-The answer is that we use a parameter matrix to form a linear combination of the inputs, thereby achieving the correct dimensionality (i.e., projecting the inputs to the correct dimensions). For the first hidden layer, the skip path adds $\boldsymbol{P}_1\boldsymbol{x}$ where $\boldsymbol{P}_1$ is a (10 × 2) _projection matrix_. This generates a version of the original predictors that has the correct size. 
-
-We also need to project the inputs again for the main path, where activation is applied. We'll use a different matrix of parameters ($\boldsymbol{W}_1$) that is the same size as $\boldsymbol{P}_1$. Both matrices coerce the input to the correct dimension, but serve different purposes:
-
-- $\boldsymbol{P}_1\boldsymbol{x}$ should represent the original input as plainly as possible in order to produce an appropriate residual effect. 
-- $\boldsymbol{W}_1^{(1)}\boldsymbol{x}$ is designed and estimated to support the nonlinear activation via $f_1(\bullet)$ so that it can learn better outgoing embedding. 
-
-The elements of both of these matrices are learnable. The first residual block is: 
+The answer in @gorishniy2021revisiting is to change the dimension once, before the first residual block. A linear layer forms linear combinations of the inputs to project them to the width used by the rest of the network:
 
 $$
-\boldsymbol{H}_1 = \boldsymbol{W}_1^{(2)}f_1\left(\boldsymbol{W}_1^{(1)}\boldsymbol{x}\right) + \boldsymbol{P}_1\boldsymbol{x}
+\boldsymbol{H}_0 = \boldsymbol{\Theta}_0\boldsymbol{x}
 $$
 
-where $\boldsymbol{W}_1^{(2)}$ is a (10 × 10) parameter matrix that enables more effective linear combinations of the activated inputs. It adds predictive capacity. The number of rows in $\boldsymbol{W}_1^{(1)}$ must be the same as the number of columns in $\boldsymbol{W}_1^{(2)}$. These features are sometimes called the _bottleneck units_. The number of rows in $\boldsymbol{W}_1^{(2)}$ represents the number of hidden units given to the _next_ layer. The matrix need not be square; it may be advantageous to tune it to have more or fewer dimensions than the bottleneck. 
+where $\boldsymbol{\Theta}_0$ is a (10 × 2) _projection matrix_ of learnable parameters. Every block after this has the same input and output width, so the skip path can add the block's input back without changing it.
 
-The next two layers also have projection matrices that are (3 × 10) and (10 × 3) for the bottleneck pattern. The equation for future blocks is: 
-
-$$
-\boldsymbol{H}_j = \boldsymbol{W}_j^{(2)}f_j\left(\boldsymbol{W}_j^{(1)}\boldsymbol{H}_{j-1}\right) + \boldsymbol{P}_j\boldsymbol{H}_{j-1} 
-$$
-Residual connections are often used with batch normalization. For tabular data, we would apply the BatchNorm operator $b(\cdot)$ to the embeddings within the activation, such as: 
+Within a block, the main path uses two parameter matrices:
 
 $$
-\boldsymbol{H}_1 = \boldsymbol{W}_1^{(2)}f_1\left(b(\boldsymbol{W}_1^{(1)}\boldsymbol{x})\right) + \boldsymbol{P}_1\boldsymbol{x}
+\boldsymbol{H}_j = \boldsymbol{W}_j^{(2)}f_j\left(\boldsymbol{W}_j^{(1)}\boldsymbol{H}_{j-1}\right) + \boldsymbol{H}_{j-1}
+$$ {#eq-resid-block}
+
+$\boldsymbol{W}_j^{(1)}$ is designed and estimated to support the nonlinear activation via $f_j(\cdot)$ so that the block can learn a better outgoing embedding. It is a ($q$ × 10) matrix; its number of rows is the _inner width_ of the block and is the number of features that are activated. $\boldsymbol{W}_j^{(2)}$ is a (10 × $q$) matrix that forms linear combinations of the activated features and returns them to the common width so that they can be added to $\boldsymbol{H}_{j-1}$. The inner width is a tuning parameter and need not be 10; it may be advantageous to make it larger or smaller than the width of the embeddings. When it is smaller, the activated features are sometimes called _bottleneck units_.
+
+It is important that the skip path leaves its input alone. The gradient of the block in @eq-resid-block with respect to its input is 
+
 $$
+\frac{\partial \boldsymbol{H}_j}{\partial \boldsymbol{H}_{j-1}} = \boldsymbol{W}_j^{(2)}\, \text{diag}\left(f_j'\right) \boldsymbol{W}_j^{(1)} + \boldsymbol{I}
+$$
+
+The identity matrix is the direct path for the gradients that was described above, and it is also why a block that estimates a residual of zero returns its input unchanged. 
+
+What if we want the width to change from block to block, such as hidden layers with dimensions (10, 3, 10)? In that case, the skip path also needs a projection matrix:
+
+$$
+\boldsymbol{H}_j = \boldsymbol{W}_j^{(2)}f_j\left(\boldsymbol{W}_j^{(1)}\boldsymbol{H}_{j-1}\right) + \boldsymbol{\Theta}_j\boldsymbol{H}_{j-1} 
+$$
+
+where, for the second block of our example, $\boldsymbol{\Theta}_2$ is (3 × 10). The two matrices applied to $\boldsymbol{H}_{j-1}$ serve different purposes: $\boldsymbol{\Theta}_j\boldsymbol{H}_{j-1}$ should represent the block's input as plainly as possible, while $\boldsymbol{W}_j^{(1)}\boldsymbol{H}_{j-1}$ feeds the activation. This works, but there is a cost. $\boldsymbol{\Theta}_j$ replaces $\boldsymbol{I}$ in the gradient, so there is no longer a guarantee that gradients pass through the block unchanged; a product of several $\boldsymbol{\Theta}_j$ matrices can shrink or grow like any other product of weight matrices. Also, a residual of zero no longer returns the block's input. @he2016identity compared the identity to several alternatives for the skip path and found that the alternatives made the models harder to optimize. For these reasons, projections on the skip path are used sparingly: only where the dimension must change. 
+
+Residual connections are often used with batch normalization. Following the pre-activation approach described in the previous section, we would apply the BatchNorm operator $b(\cdot)$ to the embeddings entering the main path, before the linear combination is formed: 
+
+$$
+\boldsymbol{H}_j = \boldsymbol{W}_j^{(2)}f_j\left(\boldsymbol{W}_j^{(1)}\,b(\boldsymbol{H}_{j-1})\right) + \boldsymbol{H}_{j-1}
+$$
+
+Note that the skip path adds the embeddings as they were before normalization. 
 
 It is difficult to say exactly why residual connections make it easier to train these models. This is partly because residual connections are almost always used in conjunction with batch normalization, as they were in @he2016deep. 
 
-@li2018visualizing makes a compelling case that using residual connections greatly smooths the loss surface and eliminates many jagged regions where gradient descent can get stuck. Additionally, @veit2016residual shows that ResNet models can be rewritten as an additive structure of submodules that are also networks, but many of them are much shallower. They showed that the model might operate more like an ensemble of simpler models and that some of these modules can be ignored without a detrimental effect on performance. 
+@li2018visualizing makes a compelling case that using residual connections greatly smooths the loss surface and eliminates many jagged regions where gradient descent can get stuck. Additionally, @veit2016residual shows that ResNet models can be rewritten as an additive structure of submodules that are also networks, but many of them are much more shallow. They showed that the model might operate more like an ensemble of simpler models and that some of these modules can be ignored without a detrimental effect on performance. 
 
 Let's move on to discuss a technique that has had a phenomenal impact on the quality of neural networks: attention. 
+
 
 ### Attention Mechanisms {#sec-cls-attention}
 
@@ -1393,9 +1408,9 @@ A database would `FILTER` on these values to find any rows that match the query.
 
 The mathematics of attention mechanisms differ, but all pursue the same strategy as the database example above. Attention computes quantitative similarity scores between the elements of the data, usually from dot products, and maps these scores to the interval $[0, 1]$. The result is a form of fuzzy matching rather than the exact matching produced by a SQL `FILTER`. 
 
-Attention weights can be computed in different ways, but we'll focus on the most prevalent approach: *dot-product attention*. We'll represent a query containing $p$ features as the vector $\boldsymbol{q}$, and a database key as $\boldsymbol{k}$, also with $p$ entries. The dot-product attention weight for these values uses function $\mathbb{a}(\boldsymbol{q}, \boldsymbol{k}) = \exp\left(\boldsymbol{q}'\boldsymbol{k}\right)$ as its kernel. From @sec-dot-prod we know that this dot product is non-negative, but generally not much more. 
+Attention weights can be computed in different ways, but we'll focus on the most prevalent approach: *dot-product attention*. We'll represent a query containing $p$ features as the vector $\boldsymbol{q}$, and a database key as $\boldsymbol{k}$, also with $p$ entries. The dot-product attention weight for these values uses function $\mathbb{a}(\boldsymbol{q}, \boldsymbol{k}) = \exp\left(\boldsymbol{q}'\boldsymbol{k}\right)$ as its kernel. 
 
-Most methods use _scaled attention_, which uses the softmax function to compute the attention weights:
+Most methods use _scaled attention_, which uses a normalizing denominator term in the softmax function:
 
 $$
 \mathbb{a}(\boldsymbol{q}, \boldsymbol{k}_i) = \frac{\exp(\boldsymbol{q}'\boldsymbol{k}_i / \sqrt{p})}{\sum_{i'}\exp(\boldsymbol{q}'\boldsymbol{k}_{i'} / \sqrt{p})},
@@ -1408,10 +1423,10 @@ The function $\mathbb{a}(\boldsymbol{q}, \boldsymbol{k}_i)$ bounds the attention
 We'll denote original values as the vector $\boldsymbol{v}$. The values could be any characteristic of our data, and we will assume that these are numbers. For our book example, values could include quantities such as the number of pages, the publisher's recommended price, etc. Suppose we are interested in the latter. Let's consider a query that affects a specific key and value pairing to produce an _attended value_: 
 
 $$
-\mathbb{A}(\boldsymbol{q}, \boldsymbol{k}_i, \boldsymbol{v}_i) =  \sum_i \mathbb{a}(\boldsymbol{q}, \boldsymbol{k}_i) \boldsymbol{v}_i
+\mathbb{A}(\boldsymbol{q}) = \sum_{i=1}^{n} \mathbb{a}(\boldsymbol{q}, \boldsymbol{k}_i), \boldsymbol{v}_i
 $$ {#eq-attention-values}
 
-Our "database" would contain many entries, say $i = 1, \ldots n$, so we would have $n$ **attended values**. For our French Canadian murder-mystery query, this would produce a weighted average of the prices of books with non-zero similarities. The weighting of multiple values can be thought of as _soft attention_, as it blends them with a weighted mean.
+Our "database" would contain many entries, say $i = 1, \ldots n$. Each query produces one **attended value**. We get several attended values only when we have several queries^[In self-attention (shown later), each of the $n$ entries also serves as a query, which yields $n$ attended values.]. For our French Canadian murder-mystery query, this would produce a weighted average of the prices of books with larger similarities. The weighting of multiple values can be thought of as _soft attention_, as it blends them with a weighted mean.
 
 ::: {.important-box}
 In this database analogy, we have a potentially vast set of information (keys and values), and to do anything useful with it, we need a focusing mechanism that aligns with our goals. Our query does just that: it narrows the scope of the data so that our computations are only influenced by the relevant items in the database. In other words, the query provides **context** for our calculations. The literature often refers to the attended values as a "recontextualization of data."
@@ -1419,7 +1434,7 @@ In this database analogy, we have a potentially vast set of information (keys an
 
 In essence, we are updating our data on a per-query basis.  A different query would generate different weights. As we'll see shortly, attention weights focus the computations on what is relevant for each individual query. 
 
-How is attention incorporated into neural networks? The attention mechanism takes incoming embeddings and produces a set of improved embeddings in a supervised manner. This means that our attention weights need to be learnable parameters so that gradient descent can optimize them. 
+How is attention incorporated into neural networks? The attention mechanism takes incoming embeddings and produces a set of improved embeddings in a supervised manner. This means that our attention weights need to be a function of learnable parameters so that gradient descent can optimize them. 
 
 Attention is usually followed by one or more layers of traditional MLP-type hidden units that take the preceding embedding and make it more predictive of the outcome. Many neural networks typically use _self-attention_ where $\boldsymbol{X}$ is the query, key, and value elements. 
 
@@ -1429,9 +1444,17 @@ There is a lot of linear algebra on the horizon. In the next section, we'll even
 
 To be more formal, let's describe the computation for a _single sample_. It enters the attention calculations as $p$ columns, that is, $p$ scalar values (across the batch, an $n \times p$ matrix). These might be the original $p$ predictors, or the hidden units from an earlier layer, depending on the situation.
 
-Because self-attention needs a vector per column to form dot products, the block first embeds each scalar column into an $m$-dimensional vector, turning one sample's $p$ scalars into a ($p \times m$) matrix $\boldsymbol{X}$. Everything below operates on this per-sample matrix; the $n$ samples are each processed the same way, independently^[In code, these per-sample ($p \times m$) matrices are computed together for speed, but the algebra is identical to handling them one at a time.]. The output of the attention block will be a re-mixed set of embeddings $\boldsymbol{Z}$ of the same shape, ($p \times m$). 
+Because self-attention needs a vector per column to form dot products, the block first embeds each scalar column into an $m$-dimensional vector. For column $j$ with value $x_j$, the embedding is
 
-Why does self-attention use $\boldsymbol{X}$ for the query, keys, and values? The idea is that, at some point in the network's architecture, we have the current set of embeddings (e.g., the computed hidden units). These are fixed in the sense that their parameters are the same across all samples predicted by the model. With attention, each sample's representation is informed by its own internal feature context. The only type of data used here is the embeddings; the outcome or any other data are not (directly) used. Attention will refocus our embeddings based on the context of each sample^[A shorter answer to the original question is that the individual embeddings are being compared to, and updated by, themselves.]. 
+$$
+\boldsymbol{e}_j = f\left(x_j,\boldsymbol{w}_j + \boldsymbol{b}_j\right)
+$$
+
+where $\boldsymbol{w}_j$ and $\boldsymbol{b}_j$ are $m$-vectors of learnable parameters and $f(\cdot)$ is an activation function. The subscripts matter: each column has its own $\boldsymbol{w}_j$ and $\boldsymbol{b}_j$, which adds $2pm$ parameters to the model. Since the input is a single number, the embedding cannot add information about the value itself. What it adds is the identity of the column. Two columns with the same value produce different vectors, and the dot products that follow can then depend on which columns are being compared.
+
+Stacking the $p$ embeddings as rows turns one sample's $p$ scalars into a ($p \times m$) matrix $\boldsymbol{X}$. Everything below operates on this per-sample matrix; the $n$ samples are each processed the same way, independently^[In code, these per-sample ($p \times m$) matrices are computed together for speed, but the algebra is identical to handling them one at a time.]. The output of the attention block will be a re-mixed set of embeddings $\boldsymbol{Z}$ of the same shape, ($p \times m$).
+
+Why does self-attention use $\boldsymbol{X}$ for the query, keys, and values? The idea is that, at some point in the network's architecture, we have the current set of embeddings (e.g., the computed hidden units). These were produced by combining the inputs with the same weights for every sample. With attention, the weights used to combine a sample's embeddings are computed from that sample's own values, so each sample's representation is informed by its own internal feature context. The only type of data used here is the embeddings; the outcome or any other data are not (directly) used. Attention will refocus our embeddings based on the context of each sample^[A shorter answer to the original question is that the individual embeddings are being compared to, and updated by, themselves.]. 
 
 The attention block estimates three sets of weight matrices, all of which are $m \times m$, that project each column's embedding into a query, key, and value: 
 
@@ -1459,9 +1482,9 @@ The part of the network that encompasses these calculations is called _an attent
 
 ### Column-wise Attention {#sec-cls-col-attention}
 
-Column attention is intended to exploit relationships among features. In neural networks, the embedding layers treat each feature independently, representing each one without reference to the others in the same sample. However, for our forestation data, we know that some predictors are correlated with one another, and we've also seen that some interact. Neural networks are complex models that can capture such relationships. However, it does this with a _fixed_ set of parameters. The model is not adapting to individual data points, so it cannot contextualize how to use their _local information_ to better predict the outcome. Column attention updates the incoming embeddings by blending them via a weighted average. The weights are determined by learned pairwise similarities among the feature embeddings.
+Column attention is intended to exploit relationships among features. In neural networks, the embedding layers treat each feature independently, representing each one without reference to the others in the same sample. However, for our forestation data, we know that some predictors are correlated with one another, and we've also seen that some interact. Neural networks are complex models that can capture such relationships. However, a hidden layer combines features using the same weights for every data point. The data point's values determine what is combined, but not how. Column attention has fixed parameters too, but they are used differently: they produce a new set of mixing weights for each data point, based on the similarities among its own feature embeddings. This lets the model use a data point's local information when deciding how its features should be combined. Column attention updates the incoming embeddings by blending them via a weighted average. The weights are determined by learned pairwise similarities among the feature embeddings.
 
-Because the column attention matrix is built _per sample_, let's again describe the computation for one sample $i$; every other sample in the batch is handled the same way, independently. For sample $i$, write its feature-embedding matrix as $\boldsymbol{E}_i$ ($p \times m$), where row $j$ is the embedding of predictor $j$. This is the per-sample version of $\boldsymbol{X}$.
+Because the column attention matrix is built _per sample_, let's again describe the computation for one sample $i$; every other sample in the batch is handled the same way, independently. For sample $i$, write its feature-embedding matrix as $\boldsymbol{E}_i$ ($p \times m$), where row $j$ is $\boldsymbol{e}_j$ evaluated at that sample's value of predictor $j$. This is the per-sample version of $\boldsymbol{X}$.
 
 Projecting with the shared weights gives the query, key, and value matrices:
 
@@ -1489,7 +1512,7 @@ $$
 \boldsymbol{A}_i = \mathbb{S}(\boldsymbol{S}_i)
 $$ 
 
-Recall that $\mathbb{S}(\cdot)$ conducts a row-wise softmax transformation (the scaling here is based on $\sqrt{m}$). Row $j$ of $\boldsymbol{A}_i$ sums to 1.0 and holds the weights describing how feature $j$ blends. 
+Recall that $\mathbb{S}(\cdot)$ conducts a row-wise softmax transformation that includes scaling based on the dimension of the inputs (e.g. $\sqrt{p}$ or similar). Row $j$ of $\boldsymbol{A}_i$ sums to 1.0 and holds the weights describing how feature $j$ blends. 
 
 Let's demonstrate with $p = 4$ columns. For sample $i$, row $j$ of $\boldsymbol{A}_i$ has four weights showing how the four value embeddings $\boldsymbol{v}_i^{(j')}$ ($j' = 1\ldots 4$) are blended to form column $j$'s attended embedding: 
 
@@ -1501,12 +1524,12 @@ Each $\boldsymbol{Z}_i^{(j)}$ is ($m\times 1$) and is the outgoing embedding for
 
 As a reminder, the attention weight matrices ($\boldsymbol{W}$'s) are initialized randomly and updated via gradient descent, optimizing the learned similarity over many gradient updates that improve the objective function. Shortly, we'll take the view that we are predicting several different data points after training, using the final estimates of the three $\boldsymbol{W}$ matrices.
 
-It is sometimes said that column attention helps the model learn important interactions. This isn't really the case; interactions are combinations of predictors (or features) that jointly act on the outcome data. Their statistical relationship, whether captured by traditional correlation or dot-product similarity, has nothing to do directly with their connection to the outcome. Column attention operates entirely on the predictor side; the outcome plays no direct role in computing the attention weights. However, it emphasizes combinations of predictors (or their embeddings) that can be more effective at modeling the outcome. Since the attention parameters are learned, the attended representations are positioned to be optimized during gradient descent. We can think of this as a "learned feature co-representation."
+It is sometimes said that column attention helps the model learn important interactions. This isn't really the case; interactions are combinations of predictors (or features) that jointly act on the outcome data. Their statistical relationship, whether captured by traditional correlation or dot-product similarity, has nothing to do directly with their connection to the outcome. Column attention operates entirely on the predictor side; the outcome plays no direct role in computing the attention weights. However, it emphasizes combinations of predictors (or their embeddings) that can be more effective at modeling the outcome. Since the attention parameters are learned, the attended representations are positioned to be optimized during gradient descent. We can think of this as a "learned feature co-representation" or as a adaptive feature engineering method that produces non-additive function of pairs of features that could be related to the outcome. 
 
 As we'll see shortly, during prediction (i.e., the forward pass), columnar attention allows incoming embeddings to be blended on a sample-by-sample basis, resulting in a better _local_ representation. This enables the model to focus the attention block's outgoing embeddings, leading to a customized representation for each data point being predicted. 
 
 ::: {.important-box}
-When we think of other machine learning models, it isn't uncommon to see a similar pattern where a prediction is based on local data. K-nearest neighbors is the most obvious method^[There is a fairly straightforward connection to KNN and kernel methods. See [Cosma's notes on _"Attention", "Transformers", in Neural Network "Large Language Models"_](https://bactra.org/notebooks/nn-attention-and-transformers.html#attention) for a good discussion.], but we can also consider tree-based models. We've seen that they produce rules that carve out rectangular regions of the predictor space, and the prediction is based on the data in that local context. Attention is similar in spirit: based on the contents of a given data point, it encourages the model to make better predictions for that data point. 
+When we think of other machine learning models, it isn't uncommon to see a similar pattern where a prediction is based on local data. K-nearest neighbors is the most obvious method^[There is a fairly straightforward connection to KNN and kernel methods. See [Cosma's notes on _"Attention", "Transformers", in Neural Network "Large Language Models"_](https://bactra.org/notebooks/nn-attention-and-transformers.html#attention) for a good discussion.], but we can also consider tree-based models. We've seen that they produce rules that carve out rectangular regions of the predictor space, and the prediction is based on the data in that local context. Attention is similar in spirit: the contents of a given data point determine how its features are weighted, just as the contents of a data point determine which terminal node, and therefore which local model, a tree uses. 
 
 However, it's also important to understand that attention's locality is learned and dynamic. For a tree, the rules are not altered based on the data. With attention, the current embeddings are adjusted based on the current data. 
 :::
@@ -1842,7 +1865,7 @@ autoint_info <-
     num_param = map_int(.extracts, ~ .x$num_param)
   ) |>
   summarize(
-    `Mean Actual Epochs` = median(epochs),
+    `Median Actual Epochs` = median(epochs),
     `# Parameters (log-10)` = log10(mean(num_param)),
     .by = c(.config)
   )
@@ -1856,7 +1879,7 @@ autoint_brier <-
   select(
     all_of(autoint_prm_nms),
     mean,
-    `Mean Actual Epochs`,
+    `Median Actual Epochs`,
     `# Parameters (log-10)`
   ) |>
   mutate(
@@ -1896,7 +1919,7 @@ autoint_nms_order <-
     "Gradient Descent Momentum",
     "Learning Rate (log-10)",
     "Batch Size (log-2)",
-    "Mean Actual Epochs",
+    "Median Actual Epochs",
     "# Parameters (log-10)"
   )
 
