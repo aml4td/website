@@ -1980,6 +1980,470 @@ Now we'll consider how attention operates on our other data dimension.
 
 `r r_comp("cls-neural-nets.html#sec-cls-multi-attention")`
 
+
+### Row-wise Attention {#sec-cls-row-attention}
+
+Row attention, also called _intersample attention_, follows the same logic as column attention but in the other direction. It tries to address the question of 
+
+> Which other rows are most similar to me, and how should they influence my representation? 
+
+As we'll see, much of what was said previously about attention above also applies. There are some additional aspects to ponder that will be addressed in this section. We would usually place this operation in a network after any initial embedding operations and before the hidden-unit layers. Shortly, we'll discuss how a specific model, SAINT, uses row attention.
+
+Recall that with column attention: 
+
+- The data available during training is the current mini-batch of data. 
+- Attention is computed per-feature and is across samples. 
+
+The first bullet point does not change. However, by transposing the attention dimension to rows, we will compute per-sample and across features. We won't belabor the mathematics of row attention because, even though the unit of computation is different, the math is basically the same. 
+
+In some ways, row attention might be more understandable than column attention. Let's once again illustrate how it works with a low-dimensional example.
+
+```{r}
+#| label: row-attention-example
+#| include: false
+
+row_attn_landmark <- tibble(A = 1, B = 1, label = paste(4))
+landmark_mat <- as.matrix(row_attn_landmark |> select(A, B))
+landmark_vec <- landmark_mat[1, ]
+
+x_seq <- seq(-3, 3, length.out = 10)
+x_n <- length(x_seq)
+grid <- crossing(A = x_seq, B = x_seq)
+grid_mat <- as.matrix(grid)
+
+landmark_orig <-
+  row_attn_landmark |>
+  select(A, B) |>
+  set_names(c("A_orig", "B_orig"))
+
+# controlled sample from the training set
+batch_ex <-
+  tibble::tribble(
+    ~A                 , ~B                  ,
+     1                 ,  1                  ,
+     0.606629100027197 ,  0.440379223736628  ,
+     1.69544006326477  ,  0.401582618295843  ,
+     0.213027111835879 ,  0.703020196990398  ,
+     0.296515475887749 ,  0.262404324764046  ,
+    -1.15664033209657  , -0.0535785509566918 ,
+    -0.839225480909319 ,  0.0723110996271392 ,
+     2.26934656760537  ,  2.68829278918183
+  )
+
+batch_mat <-
+  batch_ex |>
+  select(A, B) |>
+  as.matrix()
+
+lin <- kernlab::vanilladot()
+lin_kern <-
+  kernlab::kernelMatrix(lin, batch_mat, landmark_mat) |>
+  as_tibble() |>
+  set_names("dot_prod") |>
+  mutate(
+    dot_prod = as.numeric(dot_prod),
+    expo = exp(dot_prod / sqrt(2)),
+    scaled_dot_prod = expo / sum(expo)
+  ) |>
+  bind_cols(batch_ex) |>
+  bind_cols(landmark_orig[rep(1, 8), ]) |>
+  mutate(
+    A_wt = scaled_dot_prod * A_orig,
+    B_wt = scaled_dot_prod * B_orig
+  )
+
+attended <-
+  tibble(
+    A = weighted.mean(lin_kern$A, lin_kern$scaled_dot_prod),
+    B = weighted.mean(lin_kern$B, lin_kern$scaled_dot_prod)
+  )
+
+max_wt <- lin_kern |>
+  slice_max(scaled_dot_prod, n = 1) |>
+  select(A, B, wt = scaled_dot_prod)
+self_wt <- lin_kern |> slice(1) |> select(A, B, wt = scaled_dot_prod)
+```
+
+Let's create a fourth landmark location in the data from @fig-attention-fit and combine it with a random sample of 7 data points to simulate a batch of eight. To keep things simple, we'll use the original predictors without any initial dimension-expanding embedding operation. We can compute scaled dot-product attention for each sample across the two features. This produces an (8 × 8) matrix of attention weights. If we were interested in how much each of the 8 samples in the batch attends to the landmark, @fig-row-attention shows the results. This batch has locations that tended to be larger than the mainstream of the data for predictor B. One sample at roughly (`r round(max_wt$A, 1)`, `r round(max_wt$B, 1)`) was in approximately the same direction as the landmark (i.e., angle) and fairly far away^[This is a good example of how dot products are different from Euclidean distances. The dot product for this point is much larger than that of another point that is equidistant from the landmark but is moving in the opposite direction. Angles count in dot products.]. This value accounted for `r round(max_wt$wt * 100, 1)`% of the new attended value which the arrow indicates. The landmark attended itself with a percentage of `r round(self_wt$wt * 100, 1)`%. We can see that the attended value is pulled along the upper diagonal of the predictor space. 
+
+```{r}
+#| label: fig-row-attention
+#| echo: false
+#| out-width: 60%
+#| fig-width: 5
+#| fig-height: 4.4
+#| warning: false
+#| fig-cap: "An example of how row attention can change the embedding (landmark number 4) based on the data in the current mini-batch.  The light open circles in the background represent the entire training set, while the solid black points are the randomly selected points in a batch of 8. The size of the batch points represents how much they attend to the landmark. The red line points to the attended value of the landmark point. "
+
+col_att_grid |>
+  ggplot(aes(A, B)) +
+  geom_point(data = dat_2d_train, pch = 1, alpha = 0.1) +
+  geom_point(data = lin_kern, aes(size = scaled_dot_prod), alpha = 1) +
+  geom_segment(
+    data = bind_cols(
+      row_attn_landmark,
+      attended |>
+        rename(A_att = A, B_att = B)
+    ),
+    aes(xend = A_att, yend = B_att),
+    col = "red",
+    arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+  ) +
+  geom_point(
+    data = row_attn_landmark,
+    size = 6,
+    shape = 21,
+    fill = "white",
+    color = "black"
+  ) +
+  geom_text(data = row_attn_landmark, aes(label = label), size = 3) +
+  coord_fixed(ratio = 1) +
+  scale_size_area(max_size = 8) +
+  lims(x = c(-3, 3), y = c(-3, 3)) +
+  labs(size = "Scaled Dot\nProduct") +
+  theme_bw()
+```
+
+What happens at prediction time? After model training, how does row attention work? Consistent with previous discussions, the sample(s) being predicted undergo row attention. If a single data point is predicted, that value alone attends to itself. If multiple rows are predicted simultaneously, they attend to one another (as they would have during training if they were in the same batch). This means that the predicted values change if the prediction uses _a different collection of samples_. Despite this fact, there is a belief that predictions are generally improved by row attention. 
+
+One could also envision other prediction-time strategies. First, we could find the $K$ nearest training set neighbors of the new sample to be predicted and pass them along with it. In that way, similar samples from the training set can attend to one another. This could be made somewhat efficient by precomputing the appropriate embeddings for the training set, making nearest-neighbor search the primary computational cost. Another option, seen in the next section, is to pass the entire training set along with the new sample and use it to attend. This is a good option for a pre-trained foundational model. See @kossen2021self, @gorishniy2024tabr, and the discussion in @sec-cls-foundational for strategies to use row attention for _in context learning_. 
+
+As an example, the SAINT (Self-Attention and Inter-sample Attention Transformer) model from @somepalli2021saint uses both column and row attention in its architecture. 
+
+Apart from the target token (described below), SAINT takes a different approach to the initial embedding than AutoInt. SAINT produces the same number of embeddings for both categorical and numeric predictors. For categorical columns, there is a linear embedding that connects each level of each categorical predictor to $p_{emb}$ dimensions. Numeric predictors also generate $p_{emb}$ dimensions, but these are produced by a single MLP layer. There is one other difference, the addition of a target token, that will be described below. 
+
+Next, it applied the _SAINT block_, which encompasses alternating attention applications. It begins with a column attention block with the following steps: 
+
+1. Multi-head column attention
+2. Add a residual connection from the initial embedding results.
+3. Layer normalization
+4. A linear embedding operation
+5. A residual connection from Step 3
+6. Layer normalization
+
+where layer normalization is a variant of batch normalization described in @ba2016layer. 
+
+After this block, an analogous row attention block takes the embeddings and applies the same process, but swaps row attention for column attention in the first step. 
+
+The SAINT block can be repeated in sequence as many times as necessary. Optionally, additional hidden layers can be added to improve performance before passing the values to the final linear output layer (and softmax). 
+
+Returning to the initial embeddings, SAINT also adds a single "token" for the target value to the embedding (called a `[cls]` token in the paper and a "target token" here). It adds a learnable value to the embedding vector. During column attention, every feature can attend to the target, and vice versa, so the target slot accumulates a contextual summary of the sample^[In a very general sense, this strategy is similar to the effect-encoding methods discussed in @sec-effect-encodings, except that the target token is estimated simultaneously with the other parameters.]. During row attention, inter-sample attention sees the embedding sequence (plus the added token), so the target slot also exchanges information across samples in the batch.
+
+After the two attention blocks, the head reads only the final-layer embedding of the target token (at the first position) and passes it through the subsequent hidden layers and the output layer. From the paper: 
+
+> "We take the contextual embeddings from SAINT and pass only the embedding corresponding to the [target token] through an MLP to obtain the final prediction."
+
+At prediction time, row attention affects all samples being predicted simultaneously. 
+
+```{r}
+#| label: saint-example
+#| include: false
+#| eval: false
+
+# for how we got the itemized list below
+saint_example <-
+  saint_best |>
+  mutate(
+    target_token = TRUE,
+    attention_type = "both",
+    hidden_units = 20
+  )
+
+set.seed(28)
+torch::torch_manual_seed(12)
+saint_fit <-
+  forested_saint_res |>
+  extract_workflow() |>
+  finalize_workflow(saint_example) |>
+  fit(data = forested_train)
+
+saint_fit |>
+  extract_fit_engine() |>
+  summary()
+```
+
+Let's look at the details of a Saint model with an initial embedding size of 10 and two repeats of the attention transformer. 
+
+1. **Embedding layer** starts with:
+   - Categorical predictor: 29 country levels mapped to 10 embedding vectors using 290 parameters
+   - Numeric predictors: each of the 15 is embedded via an MLP block with layer sizes [1, 100, 10], using 18,150 parameters. 
+   - The target token also uses 10 parameters. 
+2. **Transformer**: 2 identical blocks with 8 attention heads (column and row). The output dimension is 10 for each.  
+   - Each Block: input dimension 10 to output dimension 26, yielding an output shape of 10
+     - Layer normalization (10 embeddings) using 20 parameters
+     - Column Attention using 5,130 parameters
+     - Layer normalization (10 embeddings) using 20 parameters
+     - MLP with 10 dimensions (1,290 params)
+     - Layer normalization using 170 embeddings (10 dimensions for each of 16 predictors plus the target token) using 340 parameters
+     - Row Attention using 348,330 parameters
+     - Layer normalization (170 embeddings) using 340 parameters
+     - MLP with 170 dimensions projecting to 10 dimensions (348,330 params)
+3. **Hidden Layer** ingests 10 and outputs 20 embeddings
+   - Linear operation followed by ReLU activation, with 220 parameters. 
+4. **Output head** output shape is $C = 2$
+   - Linear operation from 20 to 2: 42 parameters (includes 2 bias terms)
+   - Softmax
+
+In total, there are 1,426,412 learnable parameters. 
+
+```{r}
+#| label: tab-saint-load
+#| include: false
+
+# The tuning results are fit by R/model-saint.R in aml4td/forested_data
+results_load("forested_saint_res")
+
+saint_prm_nms <- .get_tune_parameter_names(forested_saint_res)
+
+saint_epochs <-
+  forested_saint_res |>
+  collect_extracts() |>
+  unnest(.extracts) |> 
+  summarize(
+    `Mean Actual Epochs` = median(epoch_best),
+    `# Parameters (log-10)` = log10(mean(num_param)),
+    .by = c(.config)
+  )
+
+saint_brier <-
+  collect_metrics(forested_saint_res) |>
+  filter(.metric == "brier_class") |>
+  full_join(saint_epochs, by = ".config") |>
+  select(
+    all_of(saint_prm_nms),
+    mean,
+    `Mean Actual Epochs`,
+    `# Parameters (log-10)`
+  ) |>
+  mutate(
+    `Learning Rate (log-10)` = log10(learn_rate),
+    `Batch Size (log-2)` = log2(batch_size),
+    `Target Token` = jitter(as.numeric(target_token), factor = 1 / 4)
+  ) |>
+  rename(
+    `# Embedding Dimensions` = num_embedding,
+    `Gradient Descent Momentum` = momentum,
+    `Learning Rate Scheduler` = rate_schedule,
+    `Attention Dropout Rate` = dropout_attn,
+    `# Attention Blocks` = num_attn_blocks,
+    `# Attention Heads` = num_attn_heads,
+    `Attention Type` = attention_type,
+    `Hidden Dropout Rate` = dropout_hidden,
+    `# Hidden Units` = hidden_units
+  ) |>
+  select(
+    -learn_rate,
+    -batch_size,
+    -target_token
+  ) |>
+  pivot_longer(
+    cols = c(
+      -mean,
+      -`Attention Type`,
+      -`Learning Rate Scheduler`
+    ),
+    names_to = "parameter"
+  )
+
+saint_prm_order <-
+  c(
+    "# Embedding Dimensions",
+    "# Attention Heads",
+    "# Attention Blocks",
+    "Attention Dropout Rate",
+    "Hidden Dropout Rate",
+    "# Hidden Units",
+    "Target Token",
+    "Gradient Descent Momentum",
+    "Learning Rate (log-10)",
+    "Batch Size (log-2)",
+    "Mean Actual Epochs",
+    "# Parameters (log-10)"
+  )
+
+saint_brier <-
+  saint_brier |>
+  mutate(parameter = factor(parameter, levels = saint_prm_order))
+
+
+saint_best <- show_best(forested_saint_res, metric = "brier_class", n = 1)
+```
+
+A Saint model was tuned over 25 candidates. The parameter ranges were the same as in the previous AutoInt model, as was the type of attention: column-only, row-only, or both. The tuning results in @fig-saint-cls-tune where, similar to the AutoInt results, most potential patterns are drowned out by the noise. There were several candidates whose training ended quickly on average, with very poor Brier scores^[Using AdamW as the optimizer did not improve this. Many of these used an exponential decay learning rate scheduler.].  These results detrimentally affected the visualization and were removed from the figure. 
+
+The use of a target token didn't appear to improve performance appreciably, and there is no real trend in the number of attention heads and blocks. Fewer embedding dimensions are preferred (but not too few), and low dropout rates appear favorable. Also, batch sizes with 25 or fewer samples did not perform well.
+
+Across the candidates, the best conditions were `r saint_best$num_embedding` dimensions for its initial embedding. For attention, `r saint_best$attention_type` attention was optimal with `r saint_best$num_attn_blocks` blocks, each with `r saint_best$num_attn_heads` and a dimension of and had an associated dropout rate of `r round(saint_best$dropout_attn, 2)`. The optimization favored a learning rate of 10<sup>`r round(log10(saint_best$learn_rate), 2)`</sup> with a `r fmt_sched(saint_best$rate_schedule)`, a batch size of `r saint_best$batch_size` samples and momentum of `r round(saint_best$momentum, 2)`. This resulted in a Brier score of  `r signif(autoint_best$mean[1], 3)` which, for the moment, has a slight edge over the other models for these data.
+
+```{r}
+#| label: fig-saint-cls-tune
+#| echo: false
+#| warning: false
+#| message: false
+#| out-width: 90%
+#| fig-width: 8
+#| fig-height: 7
+#| fig-cap: Saint tuning results for the forestation data. The mean epochs panel shows the average actual number of epochs used during training. The panel for the target token tuning parameter has been converted from true/false to jittered binary values.
+
+saint_brier |>
+  filter(mean < 0.10) |>
+  ggplot(aes(
+    value,
+    mean,
+    col = `Learning Rate Scheduler`,
+    pch = `Attention Type`
+  )) +
+  geom_point(alpha = 3 / 4) +
+  facet_wrap(~parameter, scales = "free_x") +
+  theme(
+    legend.position = "top",
+    legend.box = "vertical"
+    # legend.direction = "vertical"
+  ) +
+  labs(x = NULL, y = "Brier Score")
+```
+
+Now that we've described important concepts such as residual connections and attention, we'll move on to the most innovative work in tabular machine learning over the last two decades. 
+
+## Foundational Models {#sec-cls-foundational}
+
+```{r}
+#| label: load-icl-data
+#| include: false
+
+load("../RData/pfn_icl_bench.RData")
+load("../RData/icl_icl_bench.RData")
+
+icl_predictions <- bind_rows(pfn_icl_predictions, icl_icl_predictions)
+
+icl_predictions <-
+  icl_predictions |>
+  full_join(
+    icl_predictions |>
+      slice_max(sample, n = 1, by = c(model, .row)) |>
+      select(final = .pred_Yes, model, .row),
+    by = join_by(model, .row)
+  ) |>
+  mutate(
+    id = factor(.row),
+    id = reorder(id, final),
+    id = paste("Sample", as.integer(id))
+  )
+
+icl_corrs <-
+  icl_predictions |>
+  select(.pred_Yes, model, .row, sample) |>
+  pivot_wider(
+    id_cols = c(sample, .row),
+    names_from = model,
+    values_from = .pred_Yes
+  ) |>
+  group_nest(.row) |>
+  mutate(corr = map_dbl(data, ~ cor(.x$TabPFN, .x$TabICL))) |>
+  pluck("corr") |>
+  range() |>
+  round(2)
+```
+
+Foundational models are very large neural networks trained on an immense amount of training data. They are not developed for any one particular task but to create a broad understanding of a **problem domain**. Large language models are a good example; they are very proficient at understanding and reproducing human textual communication but were not designed for any one task (e.g., language translation). They can be applied, with some context, to help solve many different problems. 
+
+For tabular data, foundational models have been developed using large amounts of simulated data and are highly effective at prediction. We'll focus on "prior fitted networks" (PFN) that emulate Bayesian inference using deep learning [@muller2021transformers]. 
+
+::: {.important-box}
+The models discussed in this section are pretrained. When we use them, no additional training or parameter estimation is required. We are applying a forward pass on a finalized model. The notion of the _training set_ is different. Training has already occurred and, for these models, there were millions of training sets. However, the training data for **our** specific data set is crucial to _set the context_ for the foundational model. 
+:::
+
+We'll focus on two implementations of this type of foundational model: TabPFN [@grinsztajn2026tabpfn] and TabICL [@qu2026tabiclv2]. There is substantial engineering effort for both models, and TabPFN has been on a rapid development trajectory. TabPFN is also a proprietary model, and we don't have all of the implementation details. For these reasons, only some of the nuanced aspects of these models will be discussed here. We'll focus on the general process of how those models are trained and how they perform. These results will also lead us to describe certain parts of the architectures to gain additional intuition.
+
+Let's start by discussing the general process for training a prior fitted network. 
+
+### Developing a Tabular Foundational Model {#sec-cls-pfn-development}
+
+We've said that these models are trained on vast amounts of data. For the models under discussion here, all training data are simulated. Existing, real data sets, such as those found on the UCI Machine Learning Database, are not used for training. That's where the "prior" in PFN comes in. We'll discuss the nature of the simulated data sets in the next section, followed by the model structure. For now, let's assume we have generated a large number of distinct data sets and want to train our model. 
+
+The general idea for this training regimen starts with @muller2021transformers. They determined that if a sufficiently advanced neural network was trained on sufficient relevant data, it could produce results that approximate the posterior of a Bayesian model. They went about proving this using Gaussian Process models.  In their case, classification models were optimized using cross-entropy (e.g., multinomial negative log-likelihood), and they showed a theoretical justification for this choice. 
+
+A more concrete example comes from Appendix E.1 of the @qu2025tabicl, which describes the different phases of training the model. For example, during the first 160K optimization steps, they use a batch size of 4, with each batch containing 1,024 data points. After this, they use single batches of randomly sampled sizes in different phases. They also used the Adam optimizer, learning rate schedules, and so on. 
+
+Once the PFN model is trained and finalized, its parameters are retained, and we can push new samples through it. The key idea at this point is that in-context learning, primarily via attention mechanisms, makes it work. When predicting new samples, our training data is passed along with the new sample(s) being predicted. As previously discussed in @sec-cls-row-attention, these data can influence the embeddings in ways that make predictions relevant to our specific data. 
+
+Let's start by discussing how the artificial data sets can be generated for these models.
+
+### Data Generation {#sec-cls-pfn-training-data}
+
+Our previous discussions on Bayesian estimation discussed that a prior distribution reflects our belief about what is possible for our _model parameters_ before the data are observed. For example, in @sec-logistic-bayes, we illustrated Bayesian inference for two parameters in a logistic regression model, using two Gaussian priors.  Once the data are observed, the posterior distribution combines our prior belief with the observed data. 
+
+For prior-fitted networks, the priors also define the characteristics of the data that the model can observe, not strictly the model parameters. This can include data dimensions (e.g., number of features, classes, samples), distributional characteristics (e.g., Gaussian, uniform), relationships among predictors (e.g., multicollinearity), and relationships with the outcome. For example, we might have a small probability that a predictor has extreme outliers or missing values. 
+
+One way that all of this can come together is to use a structural causal model (SCM). This is a directed graph that uses randomness to generate the data and relationships. We start with the general notation of a _cause_; these are nodes on the graph that are latent factors that influence the joint distributions of what will be our observed data (e.g., predictors and outcome). The causes are represented as nodes on a directed graph that starts with a set of random numbers and ends with out observed columns. The causal node are not often univariate. They will modify the joint distribution of intermediate variables. 
+
+Since TabICL is a completely open-source model, let's walk through an example in which it generated a classification data set containing 1,024 data points using a specific random seed. For simplicity, we picked an example that, effectively, uses a fairly direct causal pathway. 
+
+Initially, some specific details about the simulated data are randomly determined. For our example:  
+
+ - 594 of 1,024 data points are randomly assigned to training. 
+ - A set of thirteen latent variables ($Z_1 \ldots Z_{13}$) will be used to generate the predictors and outcome.
+ - There will be three predictors: $x_1$ (numeric), $x_2$ (categorical with 7 categories), and $x_3$ (categorical but with 9 categories). 
+ - Three classes for the outcome. 
+
+TabICL generated a random causal graph that contains nodes and directed edges. @fig-scm-example shows an overview of the quantities being generated. The prior sampled a five-node graph but only node $N_2$ directly affects the observed data. This leaves three of the five (Nodes $N_3$, $N_4$, and $N_5$) with nothing downstream. Those were pruned and never evaluated. What remained were two nodes, $N_1$ feeding $N_2$. 
+
+```{r}
+#| label: fig-scm-example
+#| echo: false
+#| out-width: 70%
+#| fig-width: 6
+#| fig-height: 6
+#| fig-cap: An overview of the process that the structural causal model used to generate a random data set for classification.
+
+knitr::include_graphics("../premade/dag_combined.png")
+```
+
+The process begins when 1,024 random uniform values were generated (the "u" node in the figure), which were then transformed in Node $N_1$ by a randomly chosen function. The eight possible transformations were: multilayer perceptrons, ensembles of decision trees, nearest-neighbor discretization, linear maps, quadratic forms, Gaussian processes, soft cluster assignment, and products of two simpler functions. For this example, $N_1$ used a randomly constructed quadratic form: 
+
+$$
+\tilde{u}_i = 0.999  -0.801\,u_i -0.595\,u_i^2
+$$ 
+
+As we'll see, all subsequent simulated relationships were born from these rowwise values. 
+
+Node $N_2$ did the majority of the work for this realization. First, it selected another randomly chosen function^[From the previous list of eight functional families.] to project $\tilde{u}_i$ onto 13 latent variables. Here, a Gaussian process (with randomly generated coefficients) was chosen to create the projection. Being functions of a single random variable, the thirteen variables are _not independent_ of each other, and none of them carries any information that the first number did not already have. 
+
+The 13 latent variables were then preprocessed (centering, scaling, etc.) and also rescaled with a randomly determined importance value to modulate their effect on the outcome column. After this, the mapping between latent variables and the observed data was generated: 
+
+- $x_1$ is to be created solely on $Z_1$.
+- $x_2$ is a function of variables $Z_2, \dots, Z_8$.
+- $x_3$ is a transformation of $Z_9$.
+- The outcome is based on $Z_{10}$ and $Z_{11}$.
+- $Z_{12}$ and $Z_{13}$ will not used to generate any observed data. 
+
+For the numeric predictor, it was transformed using the method of @kumaraswamy1980generalized using: 
+
+$$
+x_{i1} = 1 - \left(1 - t_i^{\,2.26}\right)^{0.362}
+$$
+
+where $t_i = \mathrm{clip}\!\left(\frac{Z_{i1} + 1.268}{2.45},\, 0,\, 1\right)$. 
+
+The other three observed variables are all categorical and computed using nearest-neighbor discretization. For each, the observed variable is created by randomly selecting $C$ rows of the data to serve as prototypes for the $C$ possible categories.  From these, the other data are assigned to categories by finding their nearest prototype value. 
+
+For example, $x_2$ selects random points for each category in seven-dimensional space while $x_3$ randomly selects prototypes from a single latent variable ($Z_9$).
+
+Note that the system does not generate predictors and then manufacture a fixed functional relationship with the outcome. All variables in the data are simultaneously generated, and the supervised component is "baked in" from the start. 
+
+We can see the evolution of SCM simulated data sets for these foundational models in Section 4 and Appendix C of @hollmann2022tabpfn, Appendix C of @qu2025tabicl, Appendix E of @qu2026tabiclv2, and most recently, Section 2.3 of @grinsztajn2026tabpfn. Additionally, @zhang2026mitra contains a history of these data generation techniques and also proposes guiding principles for creating a data prior. @nagler2023statistical also examines PFNs from a statistical perspective. For some time, the underlying functional relationship between the predictors/causes and the target was smooth (via MLP structures). @breejen2024fine showed that unsmooth functions, specifically tree- and rule-based relationships, can also improve the quality of the final models. Similar ideas were then adopted into TabPFN and TabICL.
+
+Data-generating mechanisms can be created very quickly and do not require storage beyond the time they are used for training. The deep learning model takes these data sets as data points. Let's say that our stochastic gradient descent optimizer uses a batch size of 64. That translates to 64 randomly generated data sets of different types and sizes. A good example comes from @hollmann2025accurate where they describe data sets with dimensional priors
+
+- $n_{tr} \sim U[L,  2048]$ for some unknown lower limit $L$
+- $n_{val} = 128$
+- $p \sim Beta(0.95, 8.0)$, a right-skewed distribution, and is scaled to be between 1 and 160.
+
+Training proceeded over 2 million iterations, each with a batch size of 64 data sets. This means that 128 million synthetic data sets were used for training. @qu2026tabiclv2 reports that 82 million datasets were used to train the second version of TabICL.
+
+We'll discuss how these models can handle non-informative or very weakly informative predictors in @sec-cls-pfn-features.  
+
+
 ## Chapter References {.unnumbered}
 
 
