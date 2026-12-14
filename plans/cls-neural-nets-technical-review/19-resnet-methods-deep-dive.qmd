@@ -1,0 +1,455 @@
+---
+title: "Residual Networks Methods Deep Dive"
+---
+
+## Scope
+
+Source audited: `residual-networks:chapters/cls-neural-nets.qmd`, primarily lines 1185-1320, with downstream result/protocol checks around lines 3088-3155.
+
+Local implementation/protocol inspected:
+
+- `residual-networks:R/forested_resnet.R`
+- installed `brulee` 1.3.0.9000 implementation of `brulee_resnet()`
+
+Focus: residual-network definitions, notation, gradient explanation, projection paths, bottleneck dimensions, BatchNorm placement, relation to the `brulee` implementation, and whether the ResNet results are integrated into the chapter.
+
+> A ResNet is a feed-forward neural network that extends a plain MLP by adding residual skip connections between layers or blocks.
+
+If you want a strict taxonomy, it is not a vanilla MLP. If you want a broad taxonomy, it is an MLP-style architecture with residual connections.
+
+## Executive Summary
+
+The ResNet section is directionally right: residual blocks add a skip path to a learned main path so the block can learn a change to the representation rather than an entirely new representation. The section also correctly points readers to two important explanations for why residual networks help: easier gradient flow and smoother/easier optimization.
+
+The main issues are precision and alignment:
+
+- the earlier note says residual networks are not feed-forward models, but standard ResNets are feed-forward architectures with skip connections;
+- the basic equations should define `H_0 = x` and use a generic residual function `F_j`, so the residual identity is clear;
+- the gradient statement `f_i'(H_{i-1}) + I` is only literally true for an identity skip path and matching dimensions;
+- if a projection skip is used, the gradient contribution is the projection matrix, not `I`;
+- the bottleneck example mixes output dimensions and bottleneck dimensions, making the shapes of `W_1^{(1)}` and `W_1^{(2)}` hard to audit;
+- a learned projection skip is not guaranteed to represent the input "as plainly as possible";
+- the BatchNorm equation should match the pre-activation block more explicitly;
+- the installed `brulee_resnet()` architecture is not exactly "one residual addition after every layer" unless `residual_at` specifies that pattern;
+- the residual-branch script tunes ResNet models, but the final model-comparison code does not include `forest_resnet_set_res`.
+
+## Highest Priority Issues
+
+| Priority | Lines | Issue | Recommendation |
+|---:|---:|---|---|
+| 1 | 116-118 | The note contrasts MLPs with residual networks by implying ResNets are not feed-forward. | Say ResNets are feed-forward networks with skip connections; they are not plain sequential MLPs, but they also do not contain feedback loops. |
+| 1 | 1282 | The gradient statement uses `f_i'(H_{i-1}) + I` without conditions. | State that this holds for identity skips with matching dimensions. With projection skips, the skip contribution is the projection matrix. |
+| 1 | 1288-1303 | The bottleneck example confuses block output dimensions with bottleneck dimensions. | Define `d_{j-1}`, `b_j`, and `d_j`; then set `W_j^{(1)} in R^{b_j x d_{j-1}}`, `W_j^{(2)} in R^{d_j x b_j}`, and `Theta_j in R^{d_j x d_{j-1}}`. |
+| 1 | 1294 | The skip projection is said to represent the original input "as plainly as possible." | Rephrase: the skip path provides a dimension-compatible linear route for previous embeddings. It is learned and not constrained to be identity-like unless dimensions match and `Theta = I`. |
+| 1 | 3109-3120 | The final comparison code does not include the ResNet workflow set, despite the branch having `R/forested_resnet.R`. | Either include `forest_resnet_set_res` in `all_sets` or explicitly say ResNet was excluded and why. |
+| 2 | 1253-1280 | The residual block definition should separate the main path, skip path, and block output. | Introduce `H_j = F_j(H_{j-1}) + S_j(H_{j-1})`, where `S_j` is identity or a projection. |
+| 2 | 1310-1314 | BatchNorm placement is under-specified relative to the tabular pre-activation block. | Use `F_j(H) = W_j^{(2)} phi(W_j^{(1)} BN(H))`, or include activation/dropout if matching `brulee`. |
+| 2 | 1189-1192 | The hidden-unit distribution paragraph is duplicated. | Remove one copy. |
+| 3 | 1276, 1280, 1286, 1295 | Prose/grammar issues distract in a technical section. | Fix "the feed-forward network", remove leading space, add missing period, and use "a better outgoing embedding." |
+
+## Feed-Forward Clarification
+
+### Issue
+
+The note near lines 116-118 says MLPs are feed-forward because each layer only connects to the subsequent layer, then says residual networks are connected to previous layers and are therefore not MLPs. This can mislead readers into thinking ResNets are recurrent or feedback networks.
+
+Standard residual networks are still feed-forward in the sense that information flows from input to output without cycles. Their difference from a plain sequential MLP is that they include skip connections from earlier representations to later representations.
+
+### Recommendation
+
+Revise the note to separate "feed-forward" from "plain sequential MLP."
+
+Suggested replacement:
+
+> MLPs are usually presented as plain feed-forward networks in which each layer feeds only the next layer. Residual networks are also feed-forward, but they are not plain sequential MLPs because earlier representations are added to later block outputs through skip connections. They contain no feedback loop; the computational graph still flows from inputs to outputs.
+
+This is a conceptual correction rather than a stylistic one.
+
+## Clean Residual-Block Definition
+
+### Issue
+
+Lines 1253-1280 describe the residual idea correctly, but the notation would be clearer if the residual block were defined directly.
+
+The current equations use `f_i` for the whole layer transformation and then later say `f_i(H_{i-1}) = H_i - H_{i-1}`. That is fine if `f_i` is understood as the residual function, but earlier in the MLP equations `f_i` means the full layer map. The symbol shifts meaning.
+
+### Recommendation
+
+Use separate notation:
+
+```tex
+H_0 = x,
+\qquad
+H_j = F_j(H_{j-1}) + S_j(H_{j-1}),
+```
+
+where:
+
+- `F_j` is the main path, the learned residual transformation;
+- `S_j` is the skip path;
+- `S_j(H) = H` when dimensions match and the skip is an identity path;
+- `S_j(H) = Theta_j H` when dimensions must be projected.
+
+For the simple identity-skip case:
+
+```tex
+H_j = H_{j-1} + F_j(H_{j-1}).
+```
+
+Then the residual being learned is:
+
+```tex
+F_j(H_{j-1}) = H_j - H_{j-1}.
+```
+
+This keeps the residual interpretation while avoiding overloading `f_i`.
+
+## Gradient Explanation
+
+### Issue
+
+Line 1282 says:
+
+> for layer `i`, the gradient is `f_i'(H_{i-1}) + I`.
+
+This is the right intuition for an identity skip path, but the statement is too broad. If:
+
+```tex
+H_j = F_j(H_{j-1}) + H_{j-1},
+```
+
+then:
+
+```tex
+\frac{\partial H_j}{\partial H_{j-1}}
+=
+J_{F_j}(H_{j-1}) + I.
+```
+
+But if the skip path uses a projection:
+
+```tex
+H_j = F_j(H_{j-1}) + \Theta_j H_{j-1},
+```
+
+then:
+
+```tex
+\frac{\partial H_j}{\partial H_{j-1}}
+=
+J_{F_j}(H_{j-1}) + \Theta_j.
+```
+
+The identity term appears only when `Theta_j = I`.
+
+### Recommendation
+
+Replace the gradient sentence with:
+
+> For an identity skip connection, the block Jacobian is `J_F(H) + I`, so gradients have a direct additive route through the block even when the main path has small derivatives. If the skip path uses a learned projection, the direct route is `Theta_j` rather than `I`; the same intuition applies, but the skip is no longer a literal identity map.
+
+This is mathematically safer and helps set up the projection discussion.
+
+## Projection Skip Path
+
+### Issue
+
+Lines 1286-1295 explain dimension matching with a projection matrix `Theta_j`. That is the right idea. The issue is the interpretation:
+
+> `Theta_1 x` should represent the original input as plainly as possible in order to produce an appropriate residual effect.
+
+A learned projection skip is not constrained to preserve the input plainly. It is a learned linear map. It may approximate an identity-like embedding if that helps optimization, but it can also rotate, scale, drop, or mix coordinates.
+
+### Recommendation
+
+Use more neutral language:
+
+> The skip projection provides a direct linear path from the incoming representation to the block output with the correct dimension. When dimensions match, this path can be the identity. When dimensions differ, `Theta_j` is learned; it is best interpreted as a dimension-matching skip map, not necessarily as a plain copy of the input.
+
+This avoids giving the projection a constraint it does not have.
+
+## Bottleneck Shapes
+
+### Issue
+
+Lines 1288-1303 use an example with predictors `p = 2` and hidden output dimensions `(10, 3, 10)`, then describe `W_1^{(2)}` as `(10 x 10)`. This is hard to reconcile.
+
+For a bottleneck residual layer, the key dimensions should be:
+
+- `d_{j-1}`: incoming embedding dimension;
+- `b_j`: bottleneck dimension;
+- `d_j`: outgoing embedding dimension.
+
+Then:
+
+```tex
+W_j^{(1)} \in \mathbb{R}^{b_j \times d_{j-1}},
+\qquad
+W_j^{(2)} \in \mathbb{R}^{d_j \times b_j},
+\qquad
+\Theta_j \in \mathbb{R}^{d_j \times d_{j-1}}.
+```
+
+The block is:
+
+```tex
+H_j =
+W_j^{(2)} \phi(W_j^{(1)}H_{j-1})
++
+\Theta_jH_{j-1}.
+```
+
+If `d_{j-1} = d_j`, `Theta_j` may be the identity and need not be learned.
+
+### Recommendation
+
+Rewrite the bottleneck example in dimension-symbol form before giving numbers. Then, if using numbers, specify both bottleneck units and output units.
+
+Example:
+
+> Suppose `d_0 = 2`, `b_1 = 3`, and `d_1 = 10`. Then `W_1^{(1)}` is `3 x 2`, `W_1^{(2)}` is `10 x 3`, and `Theta_1` is `10 x 2`.
+
+This is easier to verify than saying the "hidden layers have output dimensions `(10, 3, 10)`" while also using bottleneck matrices.
+
+## BatchNorm Placement
+
+### Issue
+
+Lines 1245 and 1310-1314 say the tabular formulation uses pre-activation BatchNorm, then give:
+
+```tex
+H_1 = W_1^{(2)} f_1(b(W_1^{(1)}x)) + Theta_1x.
+```
+
+This places BatchNorm after the first linear operation and before activation. The installed `brulee_resnet()` implementation places BatchNorm before the first linear operation in each residual layer:
+
+```text
+BN(input) -> linear1 -> activation -> dropout -> linear2 -> dropout
+```
+
+The broader literature has multiple "pre-activation" variants. The chapter should make clear which one it is describing.
+
+### Recommendation
+
+If the goal is to describe the `brulee`/tabular implementation, use:
+
+```tex
+F_j(H_{j-1})
+=
+W_j^{(2)}
+\phi\!\left(
+W_j^{(1)} b(H_{j-1})
+\right),
+```
+
+and:
+
+```tex
+H_j = F_j(H_{j-1}) + S_j(H_{j-1}).
+```
+
+If dropout is included:
+
+```tex
+F_j(H)
+=
+D_2\!\left[
+W_j^{(2)}
+D_1\!\left\{
+\phi(W_j^{(1)}b(H))
+\right\}
+\right],
+```
+
+where `D_1` and `D_2` denote dropout operators during training.
+
+This aligns the mathematical description with the implementation that is likely used for the forestation ResNet script.
+
+## Implementation Alignment With brulee
+
+### What brulee Does
+
+The installed `brulee_resnet()` implementation creates a sequence of residual layers. Each layer has:
+
+```text
+BatchNorm(input_dim)
+Linear(input_dim -> bottleneck_units)
+activation
+dropout
+Linear(bottleneck_units -> hidden_units)
+dropout
+```
+
+The top-level module:
+
+- stores `hidden_units` and `bottleneck_units` as one value per layer;
+- uses `residual_at` to decide where residual additions occur;
+- defaults `residual_at` to all layers when `residual_at = NULL`;
+- creates projection layers only for residual endpoints whose input dimension differs from output dimension;
+- applies a final BatchNorm and final linear output layer.
+
+### Issue
+
+The chapter currently describes residual additions as if every hidden layer is its own residual block. That is true for the default `residual_at = seq_len(num_layers)` behavior, but `brulee_resnet()` can also group multiple layers into a residual block by setting `residual_at`.
+
+The branch script uses the parsnip-style wrapper `tabular_resnet()` and tunes:
+
+- `hidden_units`;
+- `bottleneck_units`;
+- `penalty`;
+- `learn_rate`;
+- `rate_schedule`;
+- `batch_size`;
+- `momentum`;
+- number of layers through `neural_net_grid_space_filling(..., num_layers = lyr)`.
+
+It does not explicitly tune `residual_at`, so it likely uses the default residual pattern.
+
+### Recommendation
+
+Add a short implementation note:
+
+> In the `brulee` implementation used here, each residual layer first normalizes its input, then applies a bottleneck linear map, activation, dropout, a second linear map, and another dropout. Residual additions occur at the layer indices specified by `residual_at`; when `residual_at` is left at its default, each layer ends with a residual addition. Projection layers are added only when the skip input dimension and block output dimension differ.
+
+This makes the conceptual discussion concrete without overloading the main section.
+
+## Result and Workflow Integration
+
+### Issue
+
+The residual branch has a full ResNet tuning script:
+
+```r
+R/forested_resnet.R
+```
+
+It saves:
+
+```r
+forested_resnet.RData
+forest_resnet_set_res.RData
+```
+
+However, the final model-comparison chunk at lines 3095-3120 loads and combines several workflow sets but does not load or include `forest_resnet_set_res`.
+
+### Recommendation
+
+If ResNet is intended to be part of the chapter's empirical comparison, add:
+
+```r
+load("../RData/forest_resnet_set_res.Rdata")
+```
+
+or the exact case-sensitive filename used by the saved artifact, then include it:
+
+```r
+forest_resnet_set_res,
+```
+
+inside `all_sets`.
+
+If ResNet was deliberately excluded, add one sentence:
+
+> ResNet tuning results were not included in the final comparison because ...
+
+Right now, the existence of the script and saved artifacts suggests an omission rather than a deliberate exclusion.
+
+### Case-Sensitivity Note
+
+The script saves:
+
+```r
+file = "forest_resnet_set_res.RData"
+```
+
+The branch tree lists:
+
+```text
+RData/forest_resnet_set_res.Rdata
+```
+
+If that case mismatch is real, it can fail on case-sensitive file systems. Standardize extension case across script, saved artifact, and chapter load calls.
+
+## Adjacent Normalization Section
+
+### Issue
+
+Lines 1191-1192 repeat the same paragraph about `@fig-nnet-hidden-dist` twice.
+
+### Recommendation
+
+Delete one copy. This is not a ResNet math issue, but it directly precedes the ResNet section and will distract readers before the technical transition into BatchNorm and residual blocks.
+
+## Suggested Section Structure
+
+The ResNet section would be clearer if it followed this order.
+
+### 1. Define the Residual Block
+
+Issue: the current section starts with the MLP-versus-ResNet display, but it does not define the skip path and main path as separate functions until later.
+
+Recommendation: begin with:
+
+```tex
+H_j = F_j(H_{j-1}) + S_j(H_{j-1}).
+```
+
+Then define identity skips and projection skips.
+
+### 2. Explain Why This Helps
+
+Issue: the gradient intuition is good but too absolute.
+
+Recommendation: explain the identity-skip Jacobian `J_F + I`, then add the projection-skip caveat `J_F + Theta`.
+
+### 3. Explain Dimension Matching
+
+Issue: the bottleneck example currently mixes terms.
+
+Recommendation: introduce `d_{j-1}`, `b_j`, and `d_j`; give matrix dimensions before numeric examples.
+
+### 4. Explain the Tabular Block Used Here
+
+Issue: the BatchNorm equation and the implementation are not aligned tightly enough.
+
+Recommendation: give the pre-activation tabular block:
+
+```tex
+F_j(H)
+=
+W_j^{(2)} \phi(W_j^{(1)} b(H)).
+```
+
+Then add implementation details about dropout and residual endpoints if needed.
+
+### 5. Empirical Use
+
+Issue: ResNet tuning exists in the branch but is not in the final comparison.
+
+Recommendation: either include the ResNet workflow set in the final comparison or document why it was excluded.
+
+## Minimal Corrective Text
+
+If the chapter needs a compact correction without a full rewrite, these paragraphs would fix the largest issues.
+
+### Residual Block Definition
+
+> Let `H_0 = x`. A residual block writes the next representation as `H_j = F_j(H_{j-1}) + S_j(H_{j-1})`, where `F_j` is the learned main path and `S_j` is the skip path. When dimensions match, `S_j(H) = H`; when dimensions differ, `S_j(H) = Theta_j H` for a learned projection matrix.
+
+### Gradient Explanation
+
+> With an identity skip, the block Jacobian is `J_F(H) + I`, so gradients have a direct path through the block even if the main path has small derivatives. With a projection skip, the direct path is `Theta_j` rather than `I`, so the same intuition applies but the skip is no longer a literal identity map.
+
+### Bottleneck Shapes
+
+> If the incoming dimension is `d_{j-1}`, the bottleneck dimension is `b_j`, and the outgoing dimension is `d_j`, then `W_j^{(1)}` is `b_j x d_{j-1}`, `W_j^{(2)}` is `d_j x b_j`, and the skip projection `Theta_j` is `d_j x d_{j-1}`. The block can be written as `H_j = W_j^{(2)} phi(W_j^{(1)}H_{j-1}) + Theta_jH_{j-1}`, with BatchNorm and dropout added according to the implementation.
+
+### brulee Implementation Note
+
+> In the `brulee` implementation used for the forestation ResNet tuning, each residual layer applies BatchNorm to its input, then a bottleneck linear layer, activation, dropout, a second linear layer, and another dropout. Residual additions occur at the indices specified by `residual_at`; by default, each layer receives a residual addition. Projection layers are used only when dimensions differ.
+
+### Final Comparison
+
+> The branch contains ResNet tuning results, but the final comparison chunk does not include the ResNet workflow set. Include it in `all_sets` or state why the ResNet results were excluded.
+
+These changes would make the ResNet section mathematically safer and align it more closely with the implementation used in the branch.

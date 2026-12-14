@@ -1,0 +1,402 @@
+---
+title: "Column Attention and AutoInt Methods Deep Dive"
+---
+
+## Scope
+
+Source audited: `residual-networks:chapters/cls-neural-nets.qmd`, lines 1322-1875.
+
+Focus: mathematical definitions, notation, conceptual descriptions, and the analytical-method writeup for column attention and AutoInt. This deliberately avoids fitted-object provenance and implementation-specific parameter accounting unless the text's method description would otherwise be misleading.
+
+## Executive Summary
+
+The section has the right broad goal: explain self-attention, specialize it to column-wise attention for tabular data, then motivate AutoInt as multi-head column attention. The main problem is that the prose mixes four different layers of meaning:
+
+- raw similarity scores,
+- normalized attention weights,
+- learned projection parameters,
+- resulting attended embeddings.
+
+Once those are separated, the story becomes much clearer. The current version also overstates or misstates several concepts: dot products can be negative, a single query returns one attended value, attention weights are not learned parameters, and column attention is not row-neighborhood locality like KNN. AutoInt should be described as learning sample-specific feature co-representations through supervised Q/K/V projections, not as directly learning statistical interactions in the classical product-term sense.
+
+## Core Mathematical Corrections
+
+### 1. Generic Attention Should Use `d`, Not `p`
+
+Lines 1345-1353 use `p` for the length of query and key vectors. In this chapter, `p` already means number of predictors. For attention, the relevant scale is the query/key embedding dimension, conventionally `d_k`.
+
+Suggested replacement:
+
+```tex
+\boldsymbol{q}, \boldsymbol{k}_i \in \mathbb{R}^{d_k},
+\qquad
+s_i = \frac{\boldsymbol{q}^\top \boldsymbol{k}_i}{\sqrt{d_k}}.
+```
+
+Then:
+
+```tex
+a_i = \frac{\exp(s_i)}{\sum_{r=1}^n \exp(s_r)}.
+```
+
+This makes three facts explicit:
+
+- the dot product is a score, not a weight;
+- the score can be negative;
+- the softmax produces non-negative weights summing to one.
+
+### 2. One Query Produces One Attended Value
+
+Lines 1359-1363 say that if the database has `n` entries, "we would have `n` attended values." That is not what the equation says.
+
+For one query and `n` key/value pairs:
+
+```tex
+\operatorname{Attn}(\boldsymbol{q}, K, V)
+  = \sum_{i=1}^n a_i \boldsymbol{v}_i.
+```
+
+This is one attended output vector. The input contains `n` values; the output is their weighted average for that query. There are multiple attended outputs only when there are multiple queries.
+
+### 3. Learned Parameters Versus Attention Weights
+
+Lines 1371 and 1451 say or imply that attention weights are learnable parameters. They are not parameters in the usual neural-network sense. They are computed quantities:
+
+```tex
+A = \operatorname{softmax}(QK^\top / \sqrt{d_k}).
+```
+
+The learned parameters are the projection matrices:
+
+```tex
+W_q,\quad W_k,\quad W_v
+```
+
+and possibly output projections and other layer weights. The attention weights are data-dependent: change the input sample and the attention matrix changes, even with fixed model parameters.
+
+Suggested phrasing:
+
+> The projections that produce queries, keys, and values are learned during training. The attention weights themselves are computed during each forward pass from the current embeddings.
+
+## Column-Wise Attention: Clean Mathematical Spine
+
+The column-attention derivation should start by fixing the scope: one sample at a time.
+
+Let sample `i` have `p` feature tokens, each represented by an `m`-dimensional embedding:
+
+```tex
+\boldsymbol{E}_i =
+\begin{bmatrix}
+(\boldsymbol{e}_i^{(1)})^\top \\
+\vdots \\
+(\boldsymbol{e}_i^{(p)})^\top
+\end{bmatrix}
+\in \mathbb{R}^{p \times m}.
+```
+
+For one attention head with head dimension `d_h`:
+
+```tex
+\boldsymbol{Q}_i = \boldsymbol{E}_i W_q,\qquad
+\boldsymbol{K}_i = \boldsymbol{E}_i W_k,\qquad
+\boldsymbol{V}_i = \boldsymbol{E}_i W_v,
+```
+
+where:
+
+```tex
+W_q, W_k, W_v \in \mathbb{R}^{m \times d_h}
+```
+
+and therefore:
+
+```tex
+Q_i, K_i, V_i \in \mathbb{R}^{p \times d_h}.
+```
+
+The raw score matrix is:
+
+```tex
+\boldsymbol{S}_i =
+\frac{\boldsymbol{Q}_i \boldsymbol{K}_i^\top}{\sqrt{d_h}}
+\in \mathbb{R}^{p \times p}.
+```
+
+The attention matrix is:
+
+```tex
+\boldsymbol{A}_i =
+\operatorname{row\_softmax}(\boldsymbol{S}_i)
+\in \mathbb{R}^{p \times p}.
+```
+
+The attended feature-token embeddings are:
+
+```tex
+\boldsymbol{Z}_i =
+\boldsymbol{A}_i\boldsymbol{V}_i
+\in \mathbb{R}^{p \times d_h}.
+```
+
+For feature token `j`:
+
+```tex
+\boldsymbol{z}_i^{(j)}
+=
+\sum_{r=1}^p A_i^{(j,r)} \boldsymbol{v}_i^{(r)}.
+```
+
+Interpretation:
+
+- Row `j` of `A_i` describes how feature token `j` uses all feature value vectors in the same sample.
+- Each row of `A_i` sums to one.
+- `A_i` is sample-specific.
+- `Z_i` has one updated embedding per feature token.
+
+This is the clean version of the material around lines 1379-1449.
+
+## Multi-Head Column Attention
+
+The current multi-head explanation at lines 1682-1686 is directionally right but should be more precise.
+
+For `H` heads, each head `h` has its own projections:
+
+```tex
+W_q^{(h)}, W_k^{(h)}, W_v^{(h)}.
+```
+
+Each head computes:
+
+```tex
+Z_i^{(h)}
+=
+\operatorname{row\_softmax}
+\left(
+\frac{Q_i^{(h)}(K_i^{(h)})^\top}{\sqrt{d_h}}
+\right)
+V_i^{(h)}.
+```
+
+The outputs are concatenated across the embedding dimension:
+
+```tex
+Z_i =
+\operatorname{concat}(Z_i^{(1)}, \ldots, Z_i^{(H)})
+\in \mathbb{R}^{p \times H d_h}.
+```
+
+What this means analytically:
+
+- A single attention head gives one learned similarity geometry.
+- Multiple heads give multiple learned similarity geometries in parallel.
+- It is better to say heads can represent different feature co-representation patterns than to say they necessarily find distinct "latent relationships." The latter is plausible but stronger than the math guarantees.
+
+## AutoInt as an Analytical Method
+
+The AutoInt description should be framed around these operations:
+
+1. Convert each original feature into a feature token embedding.
+2. Apply stacked multi-head column self-attention blocks.
+3. Use residual connections and nonlinearities to stabilize and enrich the feature-token representations.
+4. Flatten or pool the final token embeddings for prediction.
+
+The important analytical idea is not that AutoInt "discovers interactions" exactly like explicit interaction terms. It learns supervised feature co-representations. Those co-representations can encode interaction-like structure because:
+
+- the Q/K/V projections are trained through the prediction loss;
+- the attention matrix changes by sample;
+- the outgoing embedding for each feature token is a learned weighted combination of other feature-token value vectors in the same row.
+
+Suggested wording:
+
+> AutoInt uses column-wise self-attention to build sample-specific feature co-representations. For each sample, each feature token can draw information from the other feature tokens through attention weights computed from learned query and key projections. Because the projections are trained with the supervised loss, these co-representations can encode interaction-like structure useful for prediction. They are not, however, classical interaction terms with fixed coefficients.
+
+## Interaction Language: What To Avoid
+
+Lines 1453-1455 are trying to be careful, but the current wording goes too far in the other direction:
+
+> Their statistical relationship, whether captured by traditional correlation or dot-product similarity, has nothing to do directly with their connection to the outcome.
+
+That is true only for raw unsupervised similarity. In a trained attention layer, the dot products are between learned projections whose parameters were optimized using the outcome. The forward pass does not include the outcome, but the geometry of the embeddings has been shaped by supervised training.
+
+Better:
+
+> During prediction, the attention weights are computed only from the current feature embeddings, not from the outcome. However, the projections that define those embeddings and scores were learned from the supervised loss. Thus, column attention is not an explicit interaction test, but it can learn feature co-representations that are useful for outcome prediction.
+
+## Locality Analogy Needs Reframing
+
+The KNN/tree analogy around lines 1457-1460 risks suggesting that column attention retrieves nearby training cases. That is row-wise attention or nearest-neighbor behavior, not column-wise attention.
+
+For column attention:
+
+- the attention context is within a single sample;
+- the tokens are features, not training cases;
+- the attention matrix is `p x p`, not `n x n`;
+- "local" means sample-specific feature context, not local region of the training set.
+
+Suggested replacement:
+
+> The locality here is within a row rather than across rows. A tree or KNN prediction depends on where the sample lies relative to other samples or regions. Column attention instead customizes how the features inside the current sample are blended. The model parameters are global, but the attention weights are recomputed for each sample.
+
+## Notation Problems To Fix
+
+### Overloaded `A`
+
+The section uses:
+
+- predictor `A` in the toy data,
+- `\boldsymbol{A}_i` for the attention matrix,
+- `A_j` for updated values in the toy attention table.
+
+This is too much because the reader has to infer from context whether `A` means an input column, a matrix of attention weights, or an updated hidden value. In a section that is already trying to distinguish scores, weights, values, and outputs, this creates unnecessary ambiguity.
+
+Recommendation: keep `A_i` only for the attention matrix, and rename the updated toy-example values. Since the toy predictors are already called `A` and `B`, consider:
+
+- attention matrix: `\Omega_i` or `\boldsymbol{\Alpha}_i`, or
+- updated hidden values: `U_j`, `\tilde H_j`, or `\bar H_j`.
+
+The least invasive fix is to keep `\boldsymbol{A}_i` for attention and rename the updated values currently labeled `A_j` to `U_j`.
+
+Explicit chapter edit: update the toy table labels and prose so that `A_j` no longer names the attended outputs. For example, use `U_1`, `U_2`, and `U_3` for the updated hidden units in the toy example. Then reserve `A_i^{(j,r)}` for normalized attention weights only.
+
+### Score Matrix Versus Attention Matrix
+
+Use separate names:
+
+- `S_i`: raw scaled scores,
+- `A_i`: normalized attention weights.
+
+Issue: the current phrasing sometimes collapses the score computation and softmax into a single vague phrase. That makes it harder to explain which quantities can be negative. Scores can be negative; attention weights cannot.
+
+Recommendation: do not write "weighted softmax." Write "row-wise softmax of the scaled scores." Define:
+
+```tex
+S_i = Q_iK_i^\top / \sqrt{d_h},
+\qquad
+A_i = \operatorname{row\_softmax}(S_i).
+```
+
+Then use `S_i` whenever discussing dot products or scaling, and `A_i` whenever discussing normalized weights.
+
+### Value Vectors Versus Updated Embeddings
+
+Use:
+
+- `v_i^{(r)}` for value vectors,
+- `z_i^{(j)}` for attended output vectors.
+
+Issue: the current text says the attention process "blends `A_j` with learnable parameters." That is not the right computational sequence. The value vectors are produced by learned projections, and the attended embedding is a weighted sum of those value vectors.
+
+Recommendation: describe the flow as:
+
+```text
+embeddings -> learned value projection -> value vectors -> attention-weighted sums -> attended embeddings
+```
+
+Explicit chapter edit: replace any sentence that says attention blends attended outputs with learnable parameters. Use:
+
+> The value projection produces value vectors from the feature-token embeddings. Attention then forms weighted sums of those value vectors. The result is an attended embedding for each feature token.
+
+## Suggested Section Structure
+
+This structure is intended to fix a sequencing problem in the current draft. The chapter introduces generic attention, self-attention, a toy example, and AutoInt, but several concepts are introduced before the notation needed to interpret them. The rewrite should make each concept do one job.
+
+### 1. Start With Generic Attention, But Keep It Separate From Tabular Data
+
+Issue: the generic attention section currently uses notation that collides with the tabular notation later in the chapter. It also suggests that a single query returns multiple attended values.
+
+Recommendation: define one query, many keys, many values, and one attended output. Use `d_k` for the query/key dimension rather than `p`, because `p` should remain the number of predictors or feature tokens in the tabular section.
+
+Explicit chapter edit: replace the generic setup with:
+
+```tex
+s_i = q^\top k_i / \sqrt{d_k},
+\qquad
+a_i = \frac{\exp(s_i)}{\sum_r \exp(s_r)},
+\qquad
+z = \sum_i a_i v_i.
+```
+
+Then add one sentence:
+
+> A single query produces one attended output; multiple queries produce multiple attended outputs.
+
+This fixes the "n attended values" error before the column-attention example begins.
+
+### 2. Define Column Self-Attention as Feature-Token Attention Within One Sample
+
+Issue: readers need to know the attention context before they see a `p x p` matrix. In column attention, the context is not the full dataset. It is the set of feature tokens inside one row.
+
+Recommendation: introduce `E_i in R^{p x m}` as the feature-token embedding matrix for sample `i`, then define `Q_i`, `K_i`, `V_i`, `S_i`, `A_i`, and `Z_i` with shapes. This should appear before the toy matrix table.
+
+Explicit chapter edit: state:
+
+> For sample `i`, column attention computes a `p x p` attention matrix over that sample's `p` feature tokens. Row `j` of the matrix gives the weights used to update feature token `j` from all feature-token value vectors in the same sample.
+
+This directly separates column attention from row-neighborhood methods such as KNN.
+
+### 3. Add an Interpretation Paragraph Right After the Equations
+
+Issue: the current draft sometimes calls attention weights learned parameters. That error is easier to avoid if the chapter immediately explains what is learned and what is input-dependent.
+
+Recommendation: after the equations, add:
+
+> The projection matrices are learned during training. The attention matrix is not a stored parameter; it is recomputed during each forward pass from the current sample's feature-token embeddings.
+
+Then add:
+
+> The outcome is not used to compute attention weights at prediction time, but the projections that produce the scores were learned through the supervised loss.
+
+This resolves the tension in the current interaction discussion: attention is not an explicit interaction test using the outcome, but its learned geometry is supervised.
+
+### 4. Rewrite the Toy Example Around Source Tokens and Updated Target Tokens
+
+Issue: the toy example is useful, but the labels make the table harder to parse. In particular, `A_j` looks like either the original predictor `A` or the attention matrix `A_i`, even though it is meant to denote an updated value.
+
+Recommendation: rename the updated outputs to `U_j` or `\tilde h_j`. Make the table caption identify the axes:
+
+> Columns are source feature-token value vectors; rows are target feature tokens being updated.
+
+Then describe each cell as an attention weight from target token `j` to source token `r`. This makes it clear that the matrix rows are normalized and that the output for one target token is a weighted sum across the row.
+
+### 5. Treat Multi-Head Attention as Parallel Learned Similarity Geometries
+
+Issue: the current multi-head language risks overclaiming that each head necessarily discovers a distinct latent relationship. The method permits that interpretation, but the math only guarantees separate learned projections and separate attention matrices.
+
+Recommendation: say:
+
+> Each head has its own query, key, and value projections, so each head can learn a different way to compare and combine feature-token embeddings. The model concatenates the head outputs before later layers use them for prediction.
+
+This is accurate and still gives the reader the intended intuition.
+
+### 6. Describe AutoInt as Supervised Feature Co-Representation Learning
+
+Issue: "learns interactions" can be read as classical product-term interaction modeling. AutoInt is better described as learning sample-specific co-representations among feature tokens.
+
+Recommendation: use this conceptual summary:
+
+> AutoInt uses stacked multi-head column attention to build supervised, sample-specific feature co-representations. These representations can encode interaction-like behavior, but they are not fixed interaction coefficients.
+
+This keeps the analytical point without overstating the analogy to traditional interaction terms.
+
+## Priority Rewrite Items
+
+| Priority | Lines | Issue | Recommendation |
+|---:|---:|---|---|
+| 1 | 1345 | The generic attention notation uses `p` for query/key dimension and says dot products are non-negative. | Use `d_k` for query/key dimension. Say scores can be positive or negative; the softmax produces non-negative weights. |
+| 1 | 1363 | The text says one query over `n` values gives `n` attended values. | State that one query gives one attended output, a weighted sum of the `n` value vectors. |
+| 1 | 1371, 1451 | Attention weights are described as learned parameters. | Say learned projections produce Q/K/V; attention weights are computed from the current embeddings during the forward pass. |
+| 1 | 1400, 1430-1438 | The matrix and index formulas omit the scaling term after introducing scaled dot-product attention. | Use `QK' / sqrt(d_h)` consistently, or define the softmax operator to include scaling. |
+| 1 | 1507-1634 | The toy example overloads `A` for predictors, attention weights, and updated values. | Reserve `A_i` for attention weights and rename updated values to `U_j`, `\tilde H_j`, or similar. |
+| 2 | 1453-1455 | The interaction discussion ignores that Q/K/V projections are learned with the supervised loss. | Say the outcome is not used in the forward-pass attention computation, but the learned projections are shaped by supervised training. |
+| 2 | 1457-1460 | The locality analogy can sound like row-neighborhood locality. | Say column attention is local within one row's feature-token context, not local among nearby training rows. |
+| 2 | 1684-1690 | The multi-head description overstates what heads necessarily discover. | Say each head can learn a different feature-token similarity geometry; avoid guaranteeing distinct latent relationships. |
+| 3 | 1427 | The footnote uses malformed notation `j^'`. | Replace it with `$j$ and $j'$`. |
+| 3 | 1577 | "Weighted softmax" is imprecise. | Use "row-wise softmax of the scaled scores." |
+
+## Minimal Corrective Text
+
+If the goal is to preserve most of the chapter while repairing the method explanation, insert something like this before the column-attention example:
+
+> For one sample, let `E_i` be the `p x m` matrix of feature-token embeddings. A column-attention head computes learned query, key, and value projections `Q_i`, `K_i`, and `V_i`. The raw score matrix is `S_i = Q_i K_i' / sqrt(d_h)`, where `d_h` is the head dimension. Row-wise softmax converts these scores to the attention matrix `A_i`; each row of `A_i` sums to one. The attended embeddings are `Z_i = A_i V_i`, so feature token `j` receives a weighted sum of all value vectors in the same sample. The projection matrices are learned during training, while `A_i` is recomputed for each sample during a forward pass.
+
+That paragraph would eliminate most of the ambiguity in the current writeup.

@@ -1,0 +1,392 @@
+---
+title: "Row Attention Methods Deep Dive"
+---
+
+## Scope
+
+Source audited: `residual-networks:chapters/cls-neural-nets.qmd`, lines 1879-2031, with dependencies on the generic attention setup at lines 1322-1408.
+
+Focus: mathematical definitions, notation, conceptual descriptions, prediction-time behavior, and row attention as an analytical method. This avoids fitted-object and result-provenance issues.
+
+## Executive Summary
+
+The row-attention section has a good intuitive question:
+
+> Which other rows are most similar to me, and how should they influence my representation?
+
+That is the right conceptual entry point. The main problems are:
+
+- the text reverses the distinction between column and row attention at lines 1887-1892;
+- the row-attention example only computes attention for one landmark query, not the full `8 x 8` attention matrix described in the prose;
+- the example is useful but should be framed as a simplified kernel smoother, not as a faithful neural row-attention layer;
+- prediction-time row attention needs sharper language because predictions can depend on which other rows are included in the prediction batch/context;
+- the SAINT target-token description should clarify that the token is a learnable summary token, not the observed target value for the prediction row.
+
+## Correct Column Versus Row Distinction
+
+The section currently says:
+
+- column attention: "per-feature and across samples";
+- row attention: "per-sample and across features."
+
+This is reversed.
+
+Correct framing:
+
+| Type | Units That Attend | Context Axis | Attention Matrix |
+|---|---|---|---|
+| Column attention | feature tokens within one sample | features/columns | `p x p` per sample |
+| Row attention | sample tokens within a batch/context | rows/samples | `b x b` per feature/token context, or per row-token representation |
+
+Here `p` is the number of feature tokens and `b` is the number of rows in the current attention context, often a mini-batch during training.
+
+Minimal replacement for lines 1887-1892:
+
+> Recall that with column attention, each sample is processed separately and its feature tokens attend to one another, producing a `p x p` attention matrix for that sample. Row attention transposes the context: the row representations in the current batch or prediction context attend to one another, producing attention weights over rows. Thus, row attention can make a row's representation depend on other rows that are processed with it.
+
+## Clean Row-Attention Mathematical Spine
+
+Let a row-attention layer receive `b` row representations in the current context:
+
+```tex
+\boldsymbol{R}
+=
+\begin{bmatrix}
+(\boldsymbol{r}_1)^\top \\
+\vdots \\
+(\boldsymbol{r}_b)^\top
+\end{bmatrix}
+\in \mathbb{R}^{b \times m}.
+```
+
+Here:
+
+- `b` is the number of rows in the mini-batch or prediction context;
+- `m` is the row-embedding dimension at this point in the network;
+- each `r_i` is already an embedding, not necessarily the raw predictor vector.
+
+For one row-attention head with head dimension `d_h`:
+
+```tex
+\boldsymbol{Q} = \boldsymbol{R} W_q,\qquad
+\boldsymbol{K} = \boldsymbol{R} W_k,\qquad
+\boldsymbol{V} = \boldsymbol{R} W_v,
+```
+
+where:
+
+```tex
+W_q, W_k, W_v \in \mathbb{R}^{m \times d_h}
+```
+
+and:
+
+```tex
+Q, K, V \in \mathbb{R}^{b \times d_h}.
+```
+
+The scaled row-score matrix is:
+
+```tex
+\boldsymbol{S}
+=
+\frac{\boldsymbol{Q}\boldsymbol{K}^\top}{\sqrt{d_h}}
+\in \mathbb{R}^{b \times b}.
+```
+
+The row-attention matrix is:
+
+```tex
+\boldsymbol{A}
+=
+\operatorname{row\_softmax}(\boldsymbol{S})
+\in \mathbb{R}^{b \times b}.
+```
+
+The updated row embeddings are:
+
+```tex
+\boldsymbol{Z}
+=
+\boldsymbol{A}\boldsymbol{V}
+\in \mathbb{R}^{b \times d_h}.
+```
+
+For row `i`:
+
+```tex
+\boldsymbol{z}_i
+=
+\sum_{r=1}^{b} A_{ir}\boldsymbol{v}_r.
+```
+
+Interpretation:
+
+- Row `i` receives a weighted combination of value vectors from rows in the current context.
+- The context is the batch during training unless the method defines a different row set.
+- `A` is recomputed from the current rows during each forward pass.
+- The learned quantities are `W_q`, `W_k`, `W_v`, not the row-attention weights themselves.
+
+## Row Attention Is Context-Dependent
+
+This is the most important conceptual difference from column attention.
+
+Column attention can be computed for one sample in isolation because its context is the sample's own feature tokens. Row attention cannot be interpreted without defining the row context. A prediction for row `x_new` may differ depending on whether it is predicted:
+
+- alone;
+- with other test rows;
+- with nearest training neighbors;
+- with the full training set;
+- with a learned/cache-based retrieval context.
+
+This context dependence should be presented as a defining property, not an incidental oddity.
+
+Suggested wording for line 2002:
+
+> At prediction time, row attention requires a row context. If a single row is passed through a row-attention layer by itself, it can only attend to itself, so the row-attention operation contributes little beyond its learned projections and residual paths. If several prediction rows are passed together, their predictions can depend on one another. If training rows or nearest neighbors are included in the context, the new row can attend to those rows as well. Thus, row-attention predictions are not purely row-separable unless the prediction protocol fixes or removes the row context.
+
+## The Landmark Example Needs Sharper Framing
+
+Lines 1933-1954 compute a useful toy example: one landmark query attends to eight raw two-dimensional points with identity-like projections.
+
+However, the prose at line 1962 says:
+
+> We can compute scaled dot-product attention for each sample across the two features. This produces an (8 x 8) matrix of attention weights.
+
+The code does not compute the full `8 x 8` row-attention matrix. It computes an `8 x 1` vector of similarities between each batch row and the landmark. Then it normalizes those eight scores to get the weights used to update the landmark. That is one row of what would be the full row-attention matrix if every row were used as a query.
+
+Better framing:
+
+> To simplify the visualization, we compute only the attention weights for the landmark row as the query. In a full row-attention layer, every row in the batch would serve as a query, producing an `8 x 8` attention matrix. Here, we display the landmark's row of that matrix.
+
+Also, line 1962 says "across the two features." That phrase is misleading. The dot product is computed in a two-dimensional row-feature space, but attention is across rows. Say:
+
+> We use the two original predictors as a simple row representation and compute scaled dot-product attention over rows.
+
+## Dot Product Versus Distance
+
+The footnote around line 1962 is useful: dot products are not Euclidean distances. It should be made slightly more precise.
+
+Raw dot-product attention favors vectors with large norms and similar directions. A point far from the origin can get high attention if it points in a similar direction to the query. If the goal is similarity by angle alone, one would normalize vectors or use cosine similarity; standard scaled dot-product attention does not do that by default.
+
+Suggested addition:
+
+> Since these vectors are not normalized, the dot product reflects both direction and magnitude. A row can receive a large score because it points in a similar direction to the query, because it has a large norm, or both.
+
+This is especially important because the row-attention example uses raw predictors rather than learned, normalized embeddings.
+
+## Row Attention Versus Kernel Smoothing
+
+The toy example is essentially a kernel smoother:
+
+```tex
+\tilde{\boldsymbol{x}}_\text{landmark}
+=
+\sum_{r=1}^{b} a_r \boldsymbol{x}_r,
+\qquad
+a_r
+=
+\frac{\exp(\boldsymbol{x}_\text{landmark}^\top \boldsymbol{x}_r / \sqrt{2})}
+{\sum_{\ell=1}^{b}
+\exp(\boldsymbol{x}_\text{landmark}^\top \boldsymbol{x}_\ell / \sqrt{2})}.
+```
+
+That is a good pedagogical bridge, but the chapter should state its limitations:
+
+- real row attention uses learned Q/K/V projections;
+- real row attention operates on embeddings, not raw predictors;
+- multi-head row attention has multiple learned similarity geometries;
+- residual connections and nonlinear layers often follow the attention operation;
+- the context rows used at prediction time are part of the method definition.
+
+## Prediction-Time Behavior Needs More Care
+
+Lines 2002-2004 say that if multiple rows are predicted simultaneously, they attend to one another, and predictions change if a different collection of samples is used. This is true, but it needs a methodological conclusion.
+
+Important implications:
+
+- Prediction APIs should define the row-attention context.
+- If predictions depend on other test rows in the same call, predictions are not invariant to batching.
+- Including unlabeled test rows in each other's context can be transductive. That may be acceptable for some workflows but should be named.
+- Including training rows in the context is closer to in-context learning or retrieval-augmented prediction.
+- Passing the full training set plus the new sample is more expensive but gives a stable, well-defined context.
+
+Suggested replacement for lines 2002-2004:
+
+> Row attention makes prediction a function of both the row being predicted and the row context supplied with it. Predicting one row alone gives a different context than predicting it with other rows. Some methods use only the prediction batch; others deliberately include nearest training rows or the full training set. These choices define different prediction protocols. When row attention is used, the protocol should be fixed so that predictions are reproducible and interpretable.
+
+## SAINT Description: Method-Level Clarifications
+
+The SAINT section is broadly plausible, but a few descriptions should be tightened.
+
+### Target Token Is a Summary Token, Not the Observed Target
+
+Lines 2025-2029 describe a "target token." That name can be misunderstood as the observed outcome value. For prediction rows, the outcome is unknown. The token is better described as a learnable summary/classification token, analogous to a `[CLS]` token.
+
+Suggested wording:
+
+> SAINT prepends or includes a learnable summary token. During column attention, feature tokens and the summary token exchange information, so the summary token can accumulate a contextual representation of the sample. During row attention, the summary tokens for different rows can exchange information across the row context. The final prediction head reads the summary token representation.
+
+If the chapter keeps the term "target token," add:
+
+> This token is not the observed target value for a prediction row; it is a learned placeholder whose final embedding is used for prediction.
+
+### Alternating Column and Row Attention
+
+Lines 2010-2021 say SAINT applies a column attention block and then an analogous row attention block. That is the right idea. To make the analytical method clear, emphasize the two axes:
+
+- column attention mixes feature tokens within each row;
+- row attention mixes row representations across the current batch/context.
+
+Suggested wording:
+
+> The column block updates each row using relationships among that row's feature tokens. The row block then updates representations using relationships among rows in the current context. Repeating the pair lets information alternate between within-row feature structure and between-row sample structure.
+
+## Notation Recommendations
+
+The current text uses mostly informal language for the row-attention setup. That makes the section easy to read, but it also hides two important distinctions: the size of the full dataset versus the size of the row-attention context, and the number of features versus the embedding dimension used by attention.
+
+Recommendation: introduce a compact notation block before the example and keep those symbols fixed through the rest of the section. Use distinct symbols:
+
+- `n`: full data size;
+- `b`: row-attention context size or mini-batch size;
+- `p`: feature-token count;
+- `m`: row or token embedding dimension;
+- `d_h`: head dimension;
+- `S`: raw scaled scores;
+- `A`: attention weights;
+- `Z`: attended outputs.
+
+The most important recommendation is to reserve `b` for the row-attention context size. A row-attention matrix is usually not `n x n` unless the full dataset is used as the context. In minibatch training, it is typically `b x b`. At prediction time, `b` is whatever context the prediction protocol supplies.
+
+Avoid saying "per-sample and across features" for row attention because that describes column attention more than row attention. Use:
+
+- "per row query, across rows in the current context";
+- "the rows are the attending units";
+- "the attention matrix is `b x b` for a context of `b` rows."
+
+## Suggested Section Structure
+
+This proposed structure is not just a reordering. Each subsection addresses a specific ambiguity in the current draft. The main goal is to separate five ideas that are currently partially blended together: the mathematical operation, the interpretation of the operation, the simplified visualization, prediction-time context, and the SAINT architecture.
+
+### 1. Define Row Attention Before the Example
+
+Issue: the current section moves quickly from the verbal idea of row attention into the landmark example. Because the formal row-attention object is not defined first, later statements such as "this produces an `8 x 8` matrix" are easy to misread.
+
+Recommendation: start the section with the general operation. Define a context matrix `R in R^{b x m}`, then define:
+
+```tex
+Q = R W_q,\qquad K = R W_k,\qquad V = R W_v,
+```
+
+```tex
+S = QK^\top / \sqrt{d_h},\qquad
+A = \operatorname{row\_softmax}(S),\qquad
+Z = A V.
+```
+
+State the dimensions immediately: `S` and `A` are `b x b`, while `Z` is `b x d_h` for one head. This directly fixes the row/column ambiguity and gives the reader a reference point for interpreting the later visualization.
+
+Explicit chapter edit: insert this mathematical definition before the landmark example, not after it. The example should instantiate the definition, not serve as the first definition.
+
+### 2. Add a Short Interpretation Paragraph After the Equations
+
+Issue: the equations alone do not explain what is learned versus what is recomputed for each batch. This matters because readers may interpret the attention weights as stored model parameters or as stable similarities between training samples.
+
+Recommendation: after defining `A`, state that row `i` of `A` contains the weights used to update row `i` from the value vectors of all rows in the current context:
+
+```tex
+z_i = \sum_{r=1}^{b} A_{ir} v_r.
+```
+
+Then add two interpretive sentences:
+
+> The learned objects are the projection matrices and downstream network parameters. The attention weights are computed during the forward pass from the rows supplied in the current context, so they can change when the context changes.
+
+This fixes two conceptual problems at once: it prevents treating `A` as a learned parameter matrix, and it prepares the reader for the prediction-time context issue.
+
+### 3. Reframe the Landmark Example as One Query, Not the Full Layer
+
+Issue: the landmark code is useful, but the current prose overstates what it computes. It computes attention from one landmark query to the rows in the displayed context. It does not compute every row's query against every other row.
+
+Recommendation: introduce the example with an explicit limitation:
+
+> To visualize row attention, we compute only the landmark row's attention weights. A full row-attention layer would repeat this operation with every row as a query, producing a `b x b` attention matrix. The plot below shows one row of that matrix.
+
+This wording keeps the example but prevents the reader from thinking the plotted vector is the full `8 x 8` object.
+
+Also replace "across the two features" with:
+
+> over rows, using the two predictors as a simple row representation.
+
+That change matters because the context axis is rows. The predictors define the representation used to score rows; they are not the axis over which attention is normalized.
+
+### 4. Explain the Toy Example as Kernel Smoothing, Then Name Its Limits
+
+Issue: the landmark example resembles attention, but it omits the learned projections and neural-network context that make row attention a model component rather than a fixed similarity smoother.
+
+Recommendation: after the example, say explicitly that it is a pedagogical special case:
+
+> This example is equivalent to a softmax-weighted smoother over rows using raw predictors. It is useful for visualizing the mechanics of row attention, but a neural row-attention layer usually applies learned projections to embeddings, uses multiple heads, and is followed by residual and nonlinear transformations.
+
+This prevents the example from accidentally defining row attention as nearest-neighbor smoothing. It also makes the role of supervised learning clearer: the model learns the representation and projections that produce the attention scores.
+
+### 5. Add a Prediction-Protocol Subsection
+
+Issue: row attention is context-dependent, and this has direct methodological consequences. The current text mentions that predictions can change when different samples are included, but it does not turn that observation into an explicit requirement for a prediction protocol.
+
+Recommendation: add a short subsection titled "Prediction Context" or "Prediction Protocol" after the example. It should say that a row-attention prediction is a function of both the row being predicted and the rows supplied with it. Then list the common choices in prose:
+
+- predicting one row alone;
+- predicting a test batch together;
+- predicting with nearest training rows;
+- predicting with the full training set or another fixed reference set.
+
+For each choice, the chapter should state the consequence. Predicting alone removes most cross-row information. Predicting a test batch together can make predictions depend on batching. Including training rows or neighbors turns the context into an explicit retrieval or in-context prediction mechanism. These are different methods, not interchangeable implementation details.
+
+Explicit chapter edit: replace the current prediction-time paragraph with a version that says the context must be fixed for reproducibility and interpretation.
+
+### 6. Tighten the SAINT Description Around the Two Attention Axes
+
+Issue: the SAINT paragraph correctly says that SAINT alternates attention operations, but it should make the two axes impossible to confuse.
+
+Recommendation: write SAINT as an alternating sequence:
+
+> The column block mixes feature tokens within each row. The row block mixes row representations across the current context. Repeating the pair lets information move between within-row feature relationships and between-row sample relationships.
+
+This explicitly corrects the earlier reversal of row and column attention.
+
+### 7. Clarify the "Target Token" Terminology
+
+Issue: "target token" can sound like the observed response value. That is especially risky in a prediction section, where the target is unknown.
+
+Recommendation: either rename it to "summary token" in the chapter or define the term immediately:
+
+> The target token is a learned summary token, analogous to a classification token. It is not the observed outcome for a prediction row.
+
+This recommendation is small but important because otherwise the architecture may sound like it is feeding the unknown target into the model at prediction time.
+
+## Priority Rewrite Items
+
+| Priority | Lines | Issue | Recommendation |
+|---:|---:|---|---|
+| 1 | 1887-1892 | The text reverses the definitions of column and row attention. | Replace the paragraph with a definition that says column attention is across feature tokens within a row, while row attention is across rows in the current context. |
+| 1 | 1962 | The prose says the example produces an `8 x 8` matrix, but the code computes one landmark query's weights. | State that the visualization shows one row of the full row-attention matrix. A full layer would use every row as a query. |
+| 1 | 1962 | "Across the two features" points to the wrong axis. | Say "over rows, using the two predictors as the row representation." |
+| 1 | 2002-2004 | The prediction-time discussion notes context dependence but does not define it as a methodological requirement. | Add a prediction-protocol paragraph explaining that predictions depend on the supplied row context and that the context must be fixed. |
+| 2 | 1962 footnote | The dot-product note is directionally correct but incomplete. | Add that unnormalized dot products reflect both direction and magnitude, not pure distance or pure angular similarity. |
+| 2 | 2004 | Nearest-neighbor or training-set contexts are presented like minor implementation options. | Present them as distinct prediction protocols with different reproducibility and transductive-learning implications. |
+| 2 | 2025-2029 | "Target token" can be confused with the observed outcome. | Define it as a learned summary token and explicitly say it is not the observed target value for a prediction row. |
+| 3 | 2010-2021 | The SAINT description does not fully reinforce the two attention axes. | Add one sentence: column attention mixes feature tokens within rows; row attention mixes row representations across context rows. |
+
+## Minimal Corrective Text
+
+If preserving most of the section, insert a compact mathematical paragraph after line 1885:
+
+> Let `R` be the `b x m` matrix of row embeddings in the current context, where `b` is the mini-batch or prediction-context size. A row-attention head computes `Q = R W_q`, `K = R W_k`, and `V = R W_v`, then forms `A = row_softmax(QK' / sqrt(d_h))`. The matrix `A` is `b x b`; row `i` gives the weights used to update row `i` from the value vectors of all rows in the context. Thus row attention is across rows, while column attention is across feature tokens within a row.
+
+Then replace the prediction-time paragraph with:
+
+> At prediction time, row attention requires a specified row context. A row predicted alone can only attend to itself. A row predicted with other test rows may depend on those rows. A row predicted with nearest neighbors or the training set has a different, explicitly supplied context. These are different prediction protocols, so the context should be fixed when row attention is used for inference.
+
+Those two paragraphs would fix the largest method-level ambiguity.

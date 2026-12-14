@@ -1,0 +1,236 @@
+---
+title: "AutoInt and Column-Attention Deep Dive"
+---
+
+## Scope
+
+Source audited: `residual-networks:chapters/cls-neural-nets.qmd`, lines 1322-1875.
+
+Primary implementation checked: installed `brulee` 1.3.0.9000 / `tabby` 0.0.1.9000, plus `residual-networks:R/forested_autoint.R` and saved `RData/forested_autoint.Rdata`.
+
+Overall judgment: the section is directionally useful, but it needs a careful rewrite. The core column-attention dimensions are mostly recoverable, but the writeup currently conflates learned parameters, attention weights, score matrices, and the toy example's updated values. The AutoInt architecture summary does not match the `brulee` implementation's residual/projection structure or parameter counts.
+
+## Main Findings
+
+| ID | Lines | Issue | Why It Matters | Recommendation |
+|---|---:|---|---|---|
+| CA01 | 1345-1355 | Generic attention uses `p` as key/query length and says dot products are non-negative. | `p` is already predictor count elsewhere; dot products can be negative. This creates bad intuition before the matrix notation starts. | Use `d_k` or `m` for key/query dimension. Say scores may be positive or negative; softmax makes non-negative weights summing to one. |
+| CA02 | 1359-1363 | One query over many keys/values is said to produce `n` attended values. | The displayed equation is a weighted sum over all values, so it produces one attended value/vector per query. | Say the database has `n` values, and a single query returns one attended value. Multiple queries return multiple attended outputs. |
+| CA03 | 1371, 1451 | Attention weights are described as learnable parameters. | The learned parameters are projection matrices such as `W_q`, `W_k`, and `W_v`. Attention weights are computed from the current input. | Replace "attention weights need to be learnable parameters" with "the projections that produce the scores are learned; the attention weights are input-dependent." |
+| CA04 | 1385-1403 | Self-attention equations omit scaling in the matrix form. | Earlier prose says scaled dot-product attention; the equation uses `S(QK')V` without `/ sqrt(m)`. | Use `Z = softmax(QK' / sqrt(m)) V`, or define `S_m(X) = row_softmax(X / sqrt(m))`. |
+| CA05 | 1427-1441 | Column-attention score is called "scaled" but the formula is unscaled. | Same mismatch as CA04, repeated in index notation. | Either include `/ sqrt(m)` in `s_i^{(j,j')}` or call `s` the raw score and define `A_i = row_softmax(S_i / sqrt(m))`. |
+| CA06 | 1427 | Footnote uses `j^'`. | This is malformed notation and will distract in an already notation-heavy section. | Use `$j$ and $j'$`. |
+| CA07 | 1451, 1507-1634 | `A` is overloaded as predictor `A`, attention matrix `A_i`, and updated values `A_j`. | This is probably the largest readability problem in the column-attention example. Readers have to distinguish attention weights from updated embeddings by context only. | Keep `A_i` only for the attention matrix. Rename updated hidden values to `U_j`, `\tilde H_j`, or `\bar H_j`. |
+| CA08 | 1507-1511 | The table says columns are "incoming dimension" and rows are "outgoing values." | "Dimension" can mean embedding coordinate, but the table columns are source hidden units/features. | Use "source hidden unit" and "updated target hidden unit" or similar language. |
+| CA09 | 1577-1579 | "final attention weights (after the weighted softmax operation)" is imprecise. | Softmax is not weighted; it normalizes scores. | Say "after the scaled dot-product scores are transformed by row-wise softmax." |
+| CA10 | 1632-1634 | The text says attention "produces new embeddings that blend the `A_j` with learnable parameters." | In attention, `Z = A V`; `V` is the value projection of the inputs. The weighted sum combines value vectors using attention weights. The next learned operation is the final output layer. | Rewrite: "The attended embeddings `Z_j` are weighted sums of the value vectors. Those value vectors were produced by the learned `W_v` projection; the final linear layer then combines the flattened attended embeddings." |
+| CA11 | 1453-1455 | The interaction discussion is too categorical: it says correlations/dot products have "nothing to do directly" with outcome. | In raw inputs, yes; but the Q/K/V projections are trained through the supervised loss, so the similarity geometry is shaped by the outcome indirectly. | Say column attention does not compute interactions from the outcome during a forward pass, but learned projections make feature co-representations useful for the supervised objective. |
+| CA12 | 1457-1460 | The KNN/tree locality analogy can be read as row-neighborhood locality. | Column attention does not retrieve nearby training rows; it is local to feature tokens within the same sample. | Keep the analogy but explicitly say column attention's "locality" is within a row's feature representation, not across nearby training cases. |
+| CA13 | 1684 | "mulitple" typo. | Hygiene. | Change to "multiple." |
+| CA14 | 1688-1690 | AutoInt is described as having no need to preprocess qualitative predictors into indicators, which is true for the model interface, but the chapter should clarify the package path. | In the branch, the recipe applies `step_orderNorm(all_numeric_predictors())`; `county` remains categorical and is handled by `brulee` as an embedding lookup. | Add one sentence: "In this implementation, numeric predictors were transformed by the recipe; categorical predictors remain factors and are embedded internally." |
+| CA15 | 1690-1721 | The AutoInt architecture summary does not match the `brulee` implementation. | The chapter places a residual projection inside every attention block and omits MHA biases/output projections. `brulee` uses one input projection before the attention stack, repeated `nn_multihead_attention()` layers, one skip projection from the original embedding after the stack, then activation. | Replace the worked architecture summary with one generated from `summary()` or use the corrected parameter formula below. |
+| CA16 | 1699-1721 | Worked parameter count says 7,348, but the `brulee` implementation has 10,052 for the stated example. | This is a concrete numerical error. | Correct the count or explicitly say the current bullet list is a simplified schematic that omits biases/output projections and does not match `brulee`. Prefer correcting it. |
+| CA17 | 1747-1750 | Schedule recode maps `decay_time` to "Decay (expo)". | The branch script says `values_scheduler[-3] # No expo decay`; if `decay_time` appears, labeling it "expo" is wrong. | Recode `decay_time` as "Decay (time)" or "inverse/time decay"; keep `decay_expo` as "Decay (expo)". |
+| CA18 | 1770, 1784-1794 | Figure/prose says "average number of training epochs" and panel label says "Mean Actual Epochs", but code uses `median(epochs)`. | The statistic name is wrong. | Rename to "Median Actual Epochs" or change the summary to `mean(epochs)`. |
+| CA19 | 1770-1772 | The claims about early stopping and parameter count are directionally supported but should be phrased as descriptive. | Saved results: Spearman correlation between Brier and median epoch is about -0.51; Brier and mean parameter count is about 0.008 across 25 candidates. | Say "In this grid, poorer candidates tended to stop earlier; parameter count showed little monotone association with Brier." |
+| CA20 | 1873 | Best-model sentence uses `num_attn_heads` where attention dimension should use `num_attn_feat`. | It reports "7 heads and dimension 7"; saved best is 7 heads and dimension 8. | Use `num_attn_feat` for the dimension. Saved best: `num_embedding = 38`, `dropout_embedding = 0.20`, `num_attn_blocks = 1`, `num_attn_heads = 7`, `num_attn_feat = 8`, `dropout_attn = 0.14375`, `learn_rate = 0.1069465`, `rate_schedule = none`, `batch_size = 383`, `momentum = 0.9083333`, Brier `0.07963783`. |
+
+## Corrected Column-Attention Core
+
+Use this as the section's mathematical spine. Let `p` be the number of feature tokens in a single sample, and let `m` be the embedding dimension for each token:
+
+```tex
+\boldsymbol{E}_i \in \mathbb{R}^{p \times m}
+```
+
+For one attention head with learned projections:
+
+```tex
+\boldsymbol{Q}_i = \boldsymbol{E}_i \boldsymbol{W}_q,\quad
+\boldsymbol{K}_i = \boldsymbol{E}_i \boldsymbol{W}_k,\quad
+\boldsymbol{V}_i = \boldsymbol{E}_i \boldsymbol{W}_v,
+```
+
+where the output dimensions of the projections are `m_h` for that head. Then:
+
+```tex
+\boldsymbol{S}_i = \frac{\boldsymbol{Q}_i\boldsymbol{K}_i^\top}{\sqrt{m_h}},
+\qquad
+\boldsymbol{A}_i = \operatorname{row\_softmax}(\boldsymbol{S}_i),
+\qquad
+\boldsymbol{Z}_i = \boldsymbol{A}_i \boldsymbol{V}_i.
+```
+
+Shapes:
+
+- `Q_i`, `K_i`, `V_i`: `p x m_h`
+- `S_i`, `A_i`: `p x p`
+- `Z_i`: `p x m_h`
+
+For feature token `j`:
+
+```tex
+\boldsymbol{z}_i^{(j)}
+  = \sum_{j'=1}^p A_i^{(j,j')} \boldsymbol{v}_i^{(j')}.
+```
+
+This returns one attended vector for feature `j`, built from all value vectors in the sample. It is not a learned parameter; it is a deterministic forward-pass result given the current inputs and learned projections.
+
+## Corrected AutoInt Implementation Summary for brulee
+
+For the chapter's worked example:
+
+- `p = 16` total predictors: 1 categorical `county` with 39 levels and 15 numeric predictors.
+- `E = 7` initial embedding dimension.
+- `H = 2` attention heads.
+- `D = 13` attention features per head.
+- `A = H * D = 26` total attention embedding dimension.
+- `B = 3` attention blocks.
+- `C = 2` output classes.
+- No hidden layers after attention.
+
+The installed `brulee` implementation uses:
+
+1. Categorical embeddings: `39 x 7 = 273` parameters.
+2. Numeric embeddings: a learned `15 x 7 = 105` continuous-feature weight matrix. Each numeric value multiplies its feature's learned embedding vector; there are no numeric embedding biases.
+3. Input projection before attention: `Linear(7 -> 26)`, with `26 x 7 + 26 = 208` parameters.
+4. Three `nn_multihead_attention(embed_dim = 26, num_heads = 2)` layers. Each layer has:
+   - Q/K/V input projection weight: `3A x A = 78 x 26 = 2,028`
+   - Q/K/V bias: `3A = 78`
+   - output projection weight: `A x A = 26 x 26 = 676`
+   - output projection bias: `A = 26`
+   - total per layer: `2,808`
+5. One skip projection after the attention stack: `Linear(7 -> 26)`, with `208` parameters.
+6. ReLU activation.
+7. Flatten `16 x 26 = 416`.
+8. Output head: `Linear(416 -> 2)`, with `416 x 2 + 2 = 834` parameters.
+
+Total:
+
+```text
+embedding:          378
+input projection:   208
+attention stack:  8,424
+skip projection:    208
+output head:        834
+total:           10,052
+```
+
+General no-hidden-layer formula for the current `brulee` implementation:
+
+```text
+E * (sum_c L_c + p_cont)
++ 2 * (A * E + A)
++ B * (4 * A^2 + 4 * A)
++ C * (p * A + 1)
+```
+
+where `E = num_embedding`, `A = num_attn_heads * num_attn_feat`, `B = num_attn_blocks`, `p = p_cat + p_cont`, `L_c` are categorical level counts, and `C` is output dimension.
+
+## Suggested Rewrite Strategy
+
+The table above identifies the specific line-level issues. This rewrite strategy explains how to turn those fixes into a coherent chapter section. The goal is not only to correct isolated statements, but to keep the reader from confusing four different objects: scores, attention weights, value vectors, and attended embeddings.
+
+### 1. Decouple Generic Attention From Tabular Column Attention
+
+Issue: the current draft moves from generic attention to tabular column attention without clearly changing the unit of analysis. In generic attention, a query attends to keys and values. In column attention for tabular data, the tokens are feature embeddings within one sample. Mixing these two levels is what leads to statements such as "one query gives `n` attended values" and to reusing `p` for both vector dimension and predictor count.
+
+Recommendation: make the generic attention subsection small and self-contained. It should introduce:
+
+- one query vector `q`;
+- keys `k_1, ..., k_n`;
+- values `v_1, ..., v_n`;
+- scores `s_i = q'k_i / sqrt(d_k)`;
+- weights `a_i = softmax(s)_i`;
+- one attended output `z = sum_i a_i v_i`.
+
+Explicit chapter edit: after this generic subsection, add a transition sentence:
+
+> For tabular column attention, the same operation is applied inside one sample, where the tokens are that sample's feature embeddings rather than database records.
+
+This transition prevents the reader from carrying the wrong axis into the column-attention section.
+
+### 2. Add a Notation Table Before the Column-Attention Equations
+
+Issue: the current notation carries too much implicit meaning. `p`, `n`, embedding dimension, number of heads, per-head dimension, and output classes all appear close together. Without a notation table, the reader has to infer the meaning of each symbol from context.
+
+Recommendation: introduce the notation immediately before the first column-attention equation:
+
+| Symbol | Meaning |
+|---|---|
+| `n` | number of samples in the data set |
+| `p` | number of feature tokens or predictors |
+| `m` | feature-token embedding dimension before attention |
+| `H` | number of attention heads |
+| `D` | per-head attention dimension |
+| `A = H D` | concatenated attention dimension after all heads |
+| `C` | number of outcome classes |
+
+Explicit chapter edit: keep `p` reserved for feature-token count after this point. Use `d_k`, `d_h`, or `m` for query/key/vector dimensions instead.
+
+### 3. Rename the Toy Example's Updated Hidden Values
+
+Issue: the toy example uses `A_j` for updated hidden values while also using `A` for a predictor and `A_i` for an attention matrix. This is a notation collision, not just a cosmetic problem. It makes the prose harder to audit because the reader has to repeatedly ask whether `A` means a feature, a weight matrix, or an updated embedding.
+
+Recommendation: keep `A_i` only for attention weights and rename the updated hidden values to `U_j`, `\tilde H_j`, or `\bar H_j`.
+
+Explicit chapter edit: in the toy example table and surrounding prose, use:
+
+```tex
+U_j = \sum_{r=1}^{p} A_i^{(j,r)} v_i^{(r)}.
+```
+
+Then describe `U_j` as the updated embedding for target feature token `j`. This makes the source/target roles clear and prevents the attention matrix from being confused with the output embeddings.
+
+### 4. Rephrase the Interaction Discussion Around Co-Representations
+
+Issue: saying AutoInt "learns interactions" is directionally useful but mathematically loose. It can sound like the model is estimating fixed product-term coefficients, as in a generalized linear model with explicit interactions. On the other hand, saying attention similarities have "nothing to do directly" with the outcome goes too far, because the Q/K/V projections are learned through the supervised loss.
+
+Recommendation: describe AutoInt as learning supervised, sample-specific feature co-representations. That wording captures the key mechanism without overclaiming.
+
+Suggested replacement:
+
+> Column attention does not test for interactions by adding fixed product terms to the model. Instead, it learns feature-token representations and attention projections through the supervised loss. For each sample, the resulting attention weights determine how feature-token value vectors are combined. These sample-specific co-representations can encode interaction-like behavior useful for prediction.
+
+This phrasing also makes clear that the outcome is not used during a prediction forward pass, while still acknowledging that the learned geometry is outcome-informed through training.
+
+### 5. Replace the AutoInt Architecture Bullets With an Implementation-Accurate Summary
+
+Issue: the current worked architecture summary omits pieces that affect both the model description and the parameter count, especially multi-head-attention biases/output projections and the placement of the skip projection. As a result, the chapter's stated parameter count does not match the fitted implementation.
+
+Recommendation: either generate the architecture summary directly from the fitted object or replace the hand-written bullet list with the corrected summary in this file. If the chapter wants to stay implementation-agnostic, explicitly label the list as a schematic and avoid a precise parameter total. If it gives a parameter count, the count should match the implementation being described.
+
+Explicit chapter edit for the brulee-specific version:
+
+- define `E`, `H`, `D`, `A = H D`, `B`, `p`, and `C`;
+- list the categorical and numeric embedding parameters;
+- list the input projection;
+- list each `nn_multihead_attention()` block including Q/K/V projection, biases, output projection, and output bias;
+- list the skip projection after the attention stack;
+- list the output head;
+- compute the total from those components.
+
+This avoids the current mismatch between the architecture prose and the numerical parameter count.
+
+### 6. Separate Method Description From Result Narrative
+
+Issue: the method section and result narrative currently intermingle mathematical explanation, implementation details, and empirical conclusions. That makes small result-label errors, such as mean versus median epochs, look like method claims.
+
+Recommendation: keep the method explanation focused on attention and AutoInt mechanics. Then use a separate result paragraph for the tuning-grid findings.
+
+Explicit chapter edits:
+
+- change "average number of training epochs" to "median number of training epochs" if the code continues to use `median(epochs)`;
+- change the panel label from "Mean Actual Epochs" to "Median Actual Epochs" or change the calculation to `mean(epochs)`;
+- recode `decay_time` as "Decay (time)" or "inverse/time decay," not "Decay (expo)";
+- fix the best-model sentence so the attention dimension comes from `num_attn_feat`, not `num_attn_heads`.
+
+### 7. Phrase Empirical Claims as Descriptive Findings From This Grid
+
+Issue: the current result prose risks sounding like a general AutoInt principle when the evidence comes from one tuning grid. For example, the saved results support a descriptive association between poorer Brier scores and earlier stopping, but they do not establish a general causal relationship.
+
+Recommendation: use bounded language:
+
+> In this tuning grid, poorer candidates tended to stop earlier, while parameter count showed little monotone association with Brier score.
+
+This keeps the result useful without overgeneralizing from the specific experiment.

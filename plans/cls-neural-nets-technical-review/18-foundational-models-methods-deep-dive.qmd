@@ -1,0 +1,702 @@
+---
+title: "Foundational Models Methods Deep Dive"
+---
+
+## Scope
+
+Source audited: `residual-networks:chapters/cls-neural-nets.qmd`, lines 2204-3083.
+
+Local generation scripts inspected from the same branch:
+
+- `R/pfn_icl_grid.R`
+- `R/icl_icl_grid.R`
+- `R/pfn_ensemble_noise.R`
+- `R/forested_tab_pfn.R`
+- `R/forested_tab_icl.R`
+
+Primary source code spot-checked: current upstream `PriorLabs/TabPFN` source for the v3 architecture, model loading, classifier interface, and architecture config. This matters because the chapter gives a detailed TabPFN-v3 architectural walkthrough and several parameter counts.
+
+Focus: mathematical definitions, notation, method description, version scope, prediction protocol, and result-protocol clarity. This file does not edit the chapter source.
+
+## Executive Summary
+
+The section is ambitious and useful. It gives readers a rare, concrete walk-through of how a tabular foundation model turns a supervised training set into an in-context prediction problem. The largest methodological ideas are directionally right:
+
+- PFNs are pretrained on many synthetic tasks rather than trained from scratch on the user's data.
+- At application time, the user's labeled training rows provide the context for unlabeled rows.
+- TabPFN-style models use learned embeddings, attention, target encodings, and an output decoder rather than ordinary model fitting.
+- The forestation examples correctly treat the number of context rows and the number of ensemble estimators as empirical questions.
+
+The main problems are not with the broad story. They are with precision:
+
+- the chapter needs sharper language about "pretrained" versus "fit";
+- the TabPFN-v3 architecture should be explicitly version-scoped because the package now exposes versions beyond v3;
+- several symbols are overloaded, especially `p_agg`, which is used both like a token count and like the flattened row dimension;
+- several attention dimensions are described as "features" when they are head coordinates;
+- the column aggregator has a major shape error: the augmented token sequence is `(p + k) x p_emb`, not `(p + p_agg) x p_emb`;
+- the ICL block is sometimes described like nearest-neighbor reweighting, which is a useful intuition but too reductive for a 24-layer learned transformer;
+- the ICL-rate plots use the external test set and should be described as exploratory rather than a clean validation study;
+- the ensembling comparison appears to compare TabPFN predictions on one data split with bagged-tree predictions on `forested_train`, so the protocol should be checked and probably aligned;
+- the forestation data subsection has a title typo and likely case-sensitive `.RData` / `.Rdata` path issues.
+
+## Highest Priority Issues
+
+| Priority | Lines | Issue | Recommendation |
+|---:|---:|---|---|
+| 1 | 2721, 2741-2743 | The column aggregator confuses `k = 4` aggregation tokens with `p_agg = 512` flattened dimension. | Use `k` for the number of aggregation tokens. The sequence is `(p + k) x p_emb`; after cross-attention it is `k x p_emb`; after flattening it is `k p_emb = 512`. |
+| 1 | 2687, 2733, 2771-2772 | Attention head dimensions are called "features." | Say each head uses a 16-dimensional subspace in the 128-dimensional embedding, or a 64-dimensional subspace in the 512-dimensional ICL embedding. Reserve "features" for predictor columns. |
+| 1 | 2752 | ICL attention is described as identifying similar training rows and reweighting them. | Keep this as an intuition only, then state that the learned transformer updates row embeddings through repeated cross-attention, softmax scaling, residual connections, and MLPs. |
+| 1 | 2806 | The ICL-rate evaluation uses the test set. | Label the experiment as exploratory or move it to a validation/analysis split. Avoid using the test set for both exposition and final comparison. |
+| 1 | 2946-3018 | The ensembling comparison may use different data splits for TabPFN and bagged trees. | Verify the source of `ensemble_estimates`; if it is test data, predict bagged trees on the same test rows. If it is training data, change the prose. |
+| 1 | 3022, 3029-3030 | "Forstation" typo and `.RData` / `.Rdata` case mismatch. | Rename to "Forestation" and match the branch script filenames exactly on case-sensitive file systems. |
+| 2 | 2248-2252 | "No additional training or parameter estimation" is too broad. | Say no pretrained neural-network weights are updated, but `fit()` can still build preprocessing, label encodings, caches, and ensemble prompt configurations. |
+| 2 | 2369, 2390, 2455-2469, 2754-2756 | Target embeddings are described correctly but need stricter leakage language. | State that only labeled context rows receive target embeddings; unknown rows never receive their unknown target labels. |
+| 2 | 2409 | Parameter count is presented as stable. | Say the count is for the v3 classifier architecture inspected here; later versions, checkpoint variants, and regression heads may differ. |
+| 2 | 2917 | Correlations are described as computed "for each sample." | Say they were computed for each selected row across context sizes, using the six displayed rows if that is what the script produced. |
+| 2 | 2925-2936 | Irrelevant-predictor resistance is overgeneralized. | Bound the claim to the shown simulations and describe the mechanism as plausible, not established. |
+| 3 | 2274, 2314, 2696, 2901, 2946 | Typos and small render issues. | Fix "out observed", "causal node are", "will not used", "plas", `out-width: 8-%`, and "logit scle." |
+
+## Foundational Model Framing
+
+### Issue
+
+Lines 2244-2249 introduce foundation models as very large neural networks trained on an immense amount of data and "not developed for any one particular task." That is a good entry point for LLMs, but it is a little too broad for tabular PFNs.
+
+Tabular PFNs are domain-specific and task-structured. They are not trained for one user data set, but they are trained for a family of tabular prediction tasks under a simulated prior. A classifier PFN is still strongly oriented toward classification, and a regressor PFN is oriented toward regression. This is different from saying the model was not developed for any one task.
+
+### Recommendation
+
+Keep the LLM analogy, but distinguish "not one data set" from "not one task family."
+
+Suggested replacement:
+
+> Tabular foundation models are pretrained neural networks for a broad family of tabular prediction problems. They are not trained from scratch for the user's particular data set. Instead, they are pretrained on many synthetic supervised tasks generated from a prior over data-generating mechanisms. At application time, the user's labeled rows are supplied as context for the unlabeled rows being predicted.
+
+This is more precise than saying they are not developed for any one task.
+
+## Prior-Fitted Network Framing
+
+### Issue
+
+Lines 2246 and 2260 say PFNs emulate Bayesian inference using deep learning. This is directionally correct, but the chapter should say what part of Bayesian inference is being approximated. The model does not usually return a posterior distribution over parameters for the user's model. It approximates the posterior predictive behavior induced by a prior over data-generating tasks.
+
+### Recommendation
+
+Use "posterior predictive" language.
+
+Suggested wording:
+
+> A PFN is trained to approximate the posterior predictive distribution implied by a prior over data-generating tasks. Given context data `D_context` and a new row `x_new`, the network learns to approximate `p(y_new | x_new, D_context)` under that synthetic prior.
+
+This connects the Bayesian claim directly to the prediction problem and avoids implying that the model estimates conventional parameters for the user's data.
+
+## Pretrained Versus Fit
+
+### Issue
+
+The important box at lines 2248-2250 says no additional training or parameter estimation is required. That is true for the pretrained neural-network weights, but it can be misleading in a software chapter because `fit()` is still called and can do meaningful work.
+
+For TabPFN-style software, `fit()` may:
+
+- validate the data;
+- infer or encode categorical columns;
+- encode labels;
+- fit preprocessing transforms or store training-set preprocessing statistics;
+- build caches of training embeddings or keys;
+- create ensemble prompt/preprocessing configurations;
+- store the labeled context rows.
+
+These are not gradient updates to the foundation model, but they are still fitted state.
+
+### Recommendation
+
+Replace the broad sentence with a narrower distinction:
+
+> When applying these models, the pretrained neural-network weights are not updated. The user's labeled rows are stored and processed as context, and the software may fit preprocessing, encoders, caches, or ensemble configurations. Thus `fit()` still creates fitted state, but it does not estimate new neural-network weights by gradient descent.
+
+This prevents a reader from thinking the training set is irrelevant or that the object has no fitted state.
+
+## Version Scope
+
+### Issue
+
+Line 2252 says TabPFN has been on a rapid development trajectory. Line 2344 then says the rest of the section assumes TabPFN version 3. That caveat is necessary, but it should be stronger because the package now exposes newer versions and checkpoint variants. A detailed architecture walkthrough can become stale quickly.
+
+### Recommendation
+
+Make the architecture subsection explicitly version-scoped and separate stable ideas from version-specific implementation details.
+
+Use two categories:
+
+- Stable conceptual operations: synthetic pretraining, context rows, target encodings for labeled rows, feature/token embeddings, attention-based context mixing, and output decoding.
+- Version-specific implementation details: number of blocks, number of heads, feature grouping offsets, aggregation-token count, parameter counts, decoder design, caching, and preprocessing variants.
+
+Suggested wording:
+
+> The following architecture details describe the TabPFN-v3 classifier checkpoint inspected for this chapter. They should be read as a concrete example of a modern PFN architecture, not as a permanent definition of TabPFN.
+
+This also protects the chapter if TabPFN v3.5 or later is the default by the time readers run the code.
+
+## Notation Cleanup
+
+### Issue
+
+The section uses several symbols with meanings that are close enough to confuse:
+
+- `p`: number of original predictor columns;
+- `p_emb = 128`: embedding dimension;
+- `p_proto = 128`: number of inducing points;
+- `p_agg = 512`: flattened row dimension after aggregation;
+- `k = 4`: number of aggregation tokens.
+
+The worst problem is that `p_agg` is later used like it is the number of aggregation vectors, even though it was defined as 512.
+
+### Recommendation
+
+Use notation that separates counts from dimensions:
+
+| Symbol | Meaning |
+|---|---|
+| `n_tr` | labeled context rows |
+| `n_unk` | unknown rows to predict |
+| `p` | original predictor columns after external preprocessing |
+| `g` | feature-group size, default 3 |
+| `d` or `p_emb` | cell/token embedding dimension, 128 |
+| `I` | number of inducing points, 128 |
+| `k` | number of aggregation tokens, 4 |
+| `d_icl = k d` | row-level ICL embedding dimension, 512 |
+| `C_max` | maximum supported class count for the checkpoint |
+
+Explicit chapter edit: replace `p_agg` with `d_icl` wherever the text means the 512-dimensional row embedding. Use `k` wherever the text means the number of aggregation tokens.
+
+## Correct TabPFN-v3 Shape Spine
+
+The architecture section would be easier to audit if it used a compact shape spine before the parameter count. For the forestation example with `p = 16`, `g = 3`, `d = 128`, `I = 128`, and `k = 4`:
+
+1. Raw data:
+
+```tex
+X \in \mathbb{R}^{(n_{tr} + n_{unk}) \times p}.
+```
+
+2. Value plus missingness/infinity indicator:
+
+```tex
+X^{cell} \in \mathbb{R}^{(n_{tr} + n_{unk}) \times p \times 2}.
+```
+
+3. Feature grouping with `g = 3`, plus grouped indicators:
+
+```tex
+X^{grp} \in \mathbb{R}^{(n_{tr} + n_{unk}) \times p \times 2g}
+=
+\mathbb{R}^{(n_{tr} + n_{unk}) \times p \times 6}.
+```
+
+4. Cell embedding:
+
+```tex
+H \in \mathbb{R}^{(n_{tr} + n_{unk}) \times p \times d}.
+```
+
+5. Feature-distribution embedder keeps the same outer shape:
+
+```tex
+H^{dist} \in \mathbb{R}^{(n_{tr} + n_{unk}) \times p \times d}.
+```
+
+6. Column aggregator prepends `k` aggregation tokens per row:
+
+```tex
+H_i^+ \in \mathbb{R}^{(p + k) \times d}.
+```
+
+For the forestation data this is `(16 + 4) x 128 = 20 x 128`, not `(16 + 512) x 128`.
+
+7. After aggregation-token cross-attention, keep only the `k` aggregation tokens:
+
+```tex
+G_i \in \mathbb{R}^{k \times d}.
+```
+
+8. Flatten:
+
+```tex
+r_i = \operatorname{vec}(G_i) \in \mathbb{R}^{kd}
+=
+\mathbb{R}^{512}.
+```
+
+9. ICL transformer operates on row embeddings:
+
+```tex
+R \in \mathbb{R}^{(n_{tr} + n_{unk}) \times 512}.
+```
+
+10. Output decoder produces:
+
+```tex
+\hat P \in \mathbb{R}^{n_{unk} \times C}.
+```
+
+This shape spine would fix most of the later dimension problems.
+
+## Architecture Summary
+
+### Issue
+
+The parameter-count summary at lines 2360-2409 is useful, but several labels are imprecise:
+
+- "QKV projections" appears to include the output projection as well as Q, K, and V.
+- Stage 2 of the feature-distribution embedder is named but not itemized, even though it contributes parameters.
+- "8 heads with 16 features each" should be "8 heads with head dimension 16."
+- The total is presented as if it is a model-invariant fact rather than a v3 classifier checkpoint fact.
+
+### Recommendation
+
+Keep the count, but add caveats and improve the labels.
+
+Use:
+
+- "attention projections and output projection" instead of "QKV projections" when the count is `4 d^2`;
+- "head dimension" instead of "features";
+- "for the v3 classifier architecture inspected here" before the total;
+- "the parameter count is independent of the user's number of rows and columns, but runtime memory and computation are not."
+
+Suggested wording:
+
+> For the v3 classifier architecture inspected here, this gives 53,023,736 pretrained parameters. This count is independent of the user's number of predictor columns and class levels as long as the problem remains within the checkpoint limits. Runtime memory and prediction cost, however, still depend strongly on the number of rows, columns, estimators, and context strategy.
+
+## Preprocessing and Feature Grouping
+
+### Issue
+
+Lines 2415-2438 describe preprocessing, imputation, and indicators. The high-level story is good, but the text should be explicit that the internal preprocessing is part of the model's inference pipeline and may differ across ensemble members. Also, line 2364 says "two (16 x 2)-wide tables" per data point, which is hard to parse.
+
+### Recommendation
+
+Describe the representation as a tensor or cell channels:
+
+> Each original cell is represented by two channels: the imputed/scaled value and an indicator for finite, missing, positive-infinite, or negative-infinite status. For `p` predictors this gives a `(p x 2)` cell-channel representation per row before feature grouping.
+
+Then state:
+
+> These preprocessing steps are internal to the TabPFN inference pipeline. They are not learned from the user's data by gradient descent, but some statistics are fitted from the labeled context rows and reused for unknown rows.
+
+This is clearer than "two tables."
+
+### Feature Grouping Issue
+
+Lines 2441-2453 explain circular shifts with offsets 1, 2, and 4. This matches the upstream v3 implementation pattern, but the interpretation needs care.
+
+The text says that with many columns, the grouped neighbors are "genuinely nearby columns." That is true only when the column order has meaning, such as wavelengths in a spectrum. For ordinary tabular data, column order is usually arbitrary. The grouped columns are positional neighbors in the supplied column order, not necessarily semantically nearby features.
+
+### Recommendation
+
+Add a caveat:
+
+> The grouping is local in column position, not necessarily local in feature meaning. It is naturally interpretable when columns have a meaningful order, such as spectral wavelengths. For ordinary tabular data, it is better viewed as a fixed positional feature-mixing pattern whose effect can be varied by column-order ensembling.
+
+This also connects the grouping mechanism to the later discussion of column-order sensitivity.
+
+## Target Embeddings and Leakage Language
+
+### Issue
+
+Lines 2369, 2465-2469, and 2754-2756 correctly say that class-label embeddings are added only for training rows. This is important enough that the section should state the leakage rule every time target embeddings are introduced.
+
+### Recommendation
+
+Use consistent language:
+
+> Labeled context rows receive target embeddings. Unknown rows do not receive target embeddings because their outcomes are unavailable. Label information can reach unknown rows only through attention to labeled context rows.
+
+This prevents readers from thinking the model directly supplies the unknown target as an input.
+
+## Feature-Distribution Embedder
+
+### Issue
+
+The simplified inducing-point example is helpful, but some of its language is too interpretive:
+
+- "distributionally aware" is criticized, but then the explanation says the inducing points are "the best prototypes that encourage predictive accuracy";
+- the middle-panel interpretation says the inducing points emulate the correlation structure with larger variances;
+- the example is unsupervised and two-dimensional, whereas the real module uses learned embeddings, target information for training rows, learned inducing vectors, attention projections, residual connections, and MLPs.
+
+The example is valid as a visualization, but it should be fenced off as a toy analogy.
+
+### Recommendation
+
+Introduce the example with a stronger warning:
+
+> The following plot is a geometric analogy for the two-stage induced-attention pattern. It is not a faithful simulation of TabPFN's feature-distribution embedder because it omits learned embeddings, target embeddings, learned Q/K/V projections, softmax scaling, residual connections, and the feed-forward sublayers.
+
+Then after the example:
+
+> In the actual model, the inducing vectors are learned during pretraining. They are not chosen from the user's data and should not be interpreted as observed prototypes. They are trainable query vectors that help summarize each feature's row-wise distribution into a fixed-size intermediate representation.
+
+This keeps the intuition while limiting overinterpretation.
+
+### Cross-Attention Step Issue
+
+Lines 2687-2690 describe a query multiplier but say "then softmax is used. After this, the row-wise weights are coerced to sum to 1." Softmax is the operation that normalizes the weights to sum to one, so the sentence reads as two separate normalizations.
+
+### Recommendation
+
+Describe it as query scaling before softmax:
+
+> Before the softmax, the model rescales the query vectors using learned functions of sequence length and query content. This changes the sharpness of the dot-product scores. The row-wise softmax then produces attention weights that sum to one.
+
+This matches the conceptual role of the softmax-scaling layer without going too deep into implementation.
+
+## Column Aggregator
+
+### Major Shape Issue
+
+Lines 2718-2722 define four aggregation tokens but write:
+
+```tex
+((p + p_{agg}) \times p_{emb})
+```
+
+This is wrong under the notation introduced earlier. The sequence length after prepending aggregation tokens is `p + k`, where `k = 4`. The value `p_agg = 512` is the flattened row embedding dimension, not the number of aggregation tokens.
+
+### Recommendation
+
+Replace the equation with:
+
+```tex
+\boldsymbol{E}_i^+
+=
+\bigl[
+\boldsymbol{t}_1,\dots,\boldsymbol{t}_k,
+\boldsymbol{e}_{i1},\dots,\boldsymbol{e}_{ip}
+\bigr]
+\in
+\mathbb{R}^{(p+k)\times p_{emb}},
+```
+
+where `k = 4`.
+
+Then replace lines 2741-2743 with:
+
+> After the final cross-attention block, only the `k = 4` aggregation-token positions are retained. Each is still a 128-dimensional vector, giving a `4 x 128` representation per row. Flattening those four vectors produces one `4 * 128 = 512` dimensional row embedding for the ICL transformer.
+
+This is the most important mathematical correction in the foundational-model section.
+
+### RoPE Interpretation Issue
+
+Line 2726 says RoPE works for any number of columns. In principle RoPE is defined for arbitrary sequence lengths, but the deployed model still has practical and checkpoint-specific limits.
+
+### Recommendation
+
+Change to:
+
+> RoPE itself adds no learned feature-specific parameters and can be evaluated for variable sequence lengths, subject to the checkpoint and inference limits of the model.
+
+This is more careful than "works for any number of columns."
+
+## In-Context Learning Blocks
+
+### Similarity Language Issue
+
+Line 2752 says:
+
+> This identifies the training rows that the unknown rows most resemble and reweights them accordingly.
+
+This is a good first intuition, but it can make the ICL transformer sound like KNN. In reality, each block updates embeddings through learned projections, attention, query scaling, residual connections, and an MLP. The attention weights are not final neighbor weights; they are intermediate computations inside a deep pretrained network.
+
+### Recommendation
+
+Use a two-sentence version:
+
+> A useful intuition is that unknown rows can retrieve information from labeled context rows that are similar in the learned embedding space. However, the ICL transformer is not simply a nearest-neighbor smoother: across 24 blocks, learned cross-attention, query scaling, residual connections, and MLP sublayers repeatedly update the row embeddings.
+
+This preserves the intuition but avoids reducing the model to KNN.
+
+### Head-Dimension Issue
+
+Lines 2771-2772 say the 8 heads use a subset size of 64 and that outputs are concatenated before step 5 is applied. The first part is fine if "subset size" means head dimension; the second part is not quite right because per-head attended values are computed first, then concatenated and projected.
+
+### Recommendation
+
+Use:
+
+> Since the row embedding dimension is 512 and there are 8 heads, each head has dimension 64. Each head computes its own attended values; the head outputs are concatenated and passed through the attention output projection before the residual connection.
+
+This fixes the order of operations.
+
+### Step List Issue
+
+Line 2765 says "Use pretrained weights in a linear operation." That phrase is too vague because nearly every part of the block uses pretrained weights.
+
+### Recommendation
+
+Replace the step with:
+
+> Apply the attention output projection to the concatenated head outputs.
+
+or, if keeping the list high-level:
+
+> Project the concatenated attention output back to the row-embedding dimension.
+
+This is more specific and methodologically useful.
+
+## Output Head
+
+### Issue
+
+The output-head explanation at lines 2784-2800 is mostly good. It correctly describes unknown rows as queries, training rows as keys, and one-hot training labels as values. The main risk is that readers may think this is the only place label information enters the model, whereas the section has already described target embeddings earlier.
+
+### Recommendation
+
+Add a transition:
+
+> This decoder is a final retrieval-style use of the labeled context. Earlier target embeddings influenced the training-row representations inside the model; here, the one-hot labels are used directly as values to produce class-probability estimates.
+
+This clarifies why there are multiple target-related mechanisms.
+
+### Probability and Logit Language
+
+Line 2792 says the attended values can be viewed as probability estimates. That is fine because the values are one-hot vectors and attention weights are non-negative and sum to one. Line 2797 then converts them to log-probabilities using:
+
+```tex
+\eta_{ic} = \log(\max(\hat{p}_{ic}, \epsilon) + 3\epsilon).
+```
+
+Recommendation: say that this produces logits from clamped probability-like estimates. Also change `$log(0)$` to `$\log(0)$`.
+
+Suggested wording:
+
+> The decoder converts the clamped probability-like estimates to logits using a small epsilon for numerical stability, then applies a final softmax over the retained class columns.
+
+## ICL-Rate Experiment
+
+### Issue
+
+Lines 2804-2808 ask how much of the project training data is needed to provide context. The script answers this by repeatedly subsampling `forested_train`, fitting the context, and predicting `forested_test`. The footnote says "Unfortunately, using the test set." That caveat is important and should be elevated into the main text.
+
+This experiment is exploratory. It uses the test set to study sample-size behavior before the final leaderboard. Even if it does not tune model weights, it can still inform narrative decisions and model interpretation.
+
+### Recommendation
+
+Use a validation or analysis split for this figure if possible. If the chapter keeps the current results, describe them as exploratory:
+
+> This figure is an exploratory diagnostic computed on the held-out test set, so it should not be treated as a separate validation study. A cleaner protocol would reserve a validation set for this context-size analysis and leave the test set for the final comparison.
+
+### Terminology Recommendation
+
+The x-axis label says "Training Set Size." Because this section repeatedly says the foundation model is pretrained, use "Context Set Size" or "Labeled Context Rows" instead.
+
+Suggested labels:
+
+- x-axis: "Labeled Context Rows"
+- section title: "In-Context Learning Rate"
+- prose: "context size" rather than "training set size" when discussing PFN application.
+
+This reduces confusion between pretraining and the user's labeled context.
+
+### Selected-Row Correlation Issue
+
+Line 2917 says correlations were computed for each sample. The script stores predictions only for six selected `.row` values and only for `seed == 1`. The correlation is therefore across context sizes for each selected row, not across all samples in the test set.
+
+Recommendation:
+
+> For the six displayed rows, correlations between TabPFN and TabICL prediction trajectories were computed across the sampled context sizes.
+
+This matches the script more closely.
+
+### Render Issue
+
+Line 2901 has:
+
+```yaml
+#| out-width: 8-%
+```
+
+Recommendation: change to a valid value such as:
+
+```yaml
+#| out-width: 80%
+```
+
+## Resistance to Irrelevant Predictors
+
+### Issue
+
+Lines 2925-2936 say TabPFN is not compromised in the same way as MLPs and speculate about why. This is a useful discussion, but it should be bounded.
+
+The model does not contain traditional feature selection, but modern TabPFN software can still use preprocessing, feature subsampling for wide data, learned feature grouping, ensembling over feature orderings, and representations trained on synthetic tasks with irrelevant columns. Saying "none of the traditional mechanisms" is fine, but saying the model is "not compromised" can sound too general.
+
+### Recommendation
+
+Use:
+
+> In the simulations shown here and in the cited TabPFN-v2 results, TabPFN is much less sensitive to added irrelevant predictors than the simpler MLPs. The mechanism is not fully identified. Plausible contributors include the synthetic task prior, exposure to uninformative columns during pretraining, learned feature representations, and inference-time ensembling or preprocessing choices.
+
+This distinguishes observed behavior from mechanism.
+
+## Ensembling Section
+
+### Conceptual Issue
+
+Lines 2940-2944 correctly say that multiple estimators vary data ordering and preprocessing. The word "model variance" should be used carefully, because the pretrained weights are fixed. The variation is prompt/configuration variation, not variation from retraining a model on bootstrap samples.
+
+Recommendation:
+
+> This induces prediction variation across prompts or inference configurations rather than variation from re-estimating neural-network weights.
+
+### Protocol Issue
+
+Lines 2946-3018 compare TabPFN estimator variation to bagged-tree variation. The TabPFN estimates come from `RData/ensemble_estimates.RData`, generated from external CSVs in `delimited/per_estimator_logits_long_nXX.csv`. The bagged-tree code in the chapter predicts `forested_train`, not `forested_test`:
+
+```r
+predict(bag_fit, forested_train, type = "prob")
+```
+
+But the prose says the TabPFN model predicted the test data.
+
+This needs verification. If TabPFN predictions are for the test data, the bagged-tree predictions should also be for the test data. If TabPFN predictions are for the training data, the prose should say so.
+
+### Recommendation
+
+Use the same rows for both panels. For example:
+
+```r
+predict(bag_fit, forested_test, type = "prob")
+```
+
+if the TabPFN logits are test-set predictions.
+
+Then add:
+
+> Both panels use the same prediction rows; only the estimator-generation mechanism differs.
+
+Without that alignment, the figure may compare estimator variation across different data distributions.
+
+### Wording and Typo Fixes
+
+Line 2946 says "logit scle." Change to "logit scale."
+
+Line 2946 says "trained a TabPFN model." Because this section emphasizes pretrained models, use:
+
+> fit the TabPFN context/preprocessing object
+
+or:
+
+> applied TabPFN with reshuffled row orders and categorical-level orders.
+
+## Forestation Application
+
+### Issue
+
+The subsection title at line 3022 says "Application to the Forstation Data." This should be "Forestation."
+
+### File Case Issue
+
+The residual-branch scripts save:
+
+```r
+RData/forested_tabpfn.Rdata
+RData/forested_tabicl.Rdata
+```
+
+The chapter loads:
+
+```r
+load("../RData/forested_tabpfn.RData")
+load("../RData/forested_tabicl.RData")
+```
+
+On a case-sensitive file system, this can fail. Match the saved filenames exactly, or standardize all RData filenames to one case.
+
+### Result Language
+
+Line 3024 says TabPFN performs better and has a slight edge over TabICL, but the next sentence says they are practically equivalent. That can stay, but the evidence should be described consistently.
+
+Suggested wording:
+
+> TabPFN has the lowest mean Brier score in this tuning grid, but the difference from TabICL is small. The next section treats them as practically close.
+
+Line 3082 says "better than a single value." Use "better than a single estimator."
+
+## Suggested Section Structure
+
+This section would be easier to follow if it separated conceptual PFN ideas from the TabPFN-v3 implementation details and from empirical diagnostics.
+
+### 1. Define Tabular PFNs
+
+Issue: the opening currently uses a broad foundation-model definition and then jumps into PFNs.
+
+Recommendation: define PFNs as posterior-predictive approximators trained on synthetic task priors. Explain that the user's labeled rows are context, not a conventional training set for updating weights.
+
+### 2. Explain Synthetic Task Generation
+
+Issue: the SCM example is useful but has enough details that readers may lose the high-level point.
+
+Recommendation: start the subsection with:
+
+> The synthetic prior defines what kinds of tabular problems the model expects to solve.
+
+Then use the SCM example as a concrete realization, not as the definition of all PFN priors.
+
+### 3. Give a Version-Scoped TabPFN-v3 Shape Spine
+
+Issue: the current architecture summary gives parameter counts before the shapes are fully established.
+
+Recommendation: insert the shape spine above. This will fix the `k` versus `p_agg` confusion and make the rest of the architecture easier to audit.
+
+### 4. Describe Each Module by Its Role
+
+Recommendation:
+
+- preprocessing: make inputs numeric and encode missingness;
+- feature grouping: provide local positional cross-feature context;
+- cell and target embeddings: create token vectors and inject labels for context rows only;
+- feature-distribution embedder: summarize row-wise distributions per feature using induced attention;
+- column aggregator: reduce variable feature-token count to a fixed row embedding;
+- ICL transformer: update row embeddings using labeled context rows;
+- output decoder: retrieve one-hot labels through attention and turn them into logits/probabilities.
+
+### 5. Keep Parameter Counts in a Caveated Box
+
+Issue: parameter counts are useful but fragile.
+
+Recommendation: put them in a "for this checkpoint" box and avoid making the count part of the conceptual definition.
+
+### 6. Empirical Diagnostics
+
+Recommendation: separate:
+
+- context-size diagnostic;
+- irrelevant-predictor discussion;
+- ensembling variation;
+- forestation tuning.
+
+For each, state the data split and whether the result is exploratory or part of final evaluation.
+
+## Minimal Corrective Text
+
+If the chapter needs a compact correction without a full rewrite, these paragraphs would address the largest issues.
+
+### Version Scope
+
+> The following architecture details describe the TabPFN-v3 classifier checkpoint inspected for this chapter. They are intended as a concrete example of a tabular PFN architecture. Later TabPFN versions and checkpoint variants may change the number of blocks, heads, preprocessing steps, decoder details, and parameter counts.
+
+### Pretrained Versus Fit
+
+> Applying TabPFN does not update the pretrained neural-network weights. The user's labeled rows are used as context, and the software may still fit preprocessing, label encodings, caches, and ensemble prompt configurations. Thus the training set remains essential, but it is used for in-context prediction rather than gradient-based weight estimation.
+
+### Correct Aggregator Shape
+
+> For a row with `p` feature-token embeddings, TabPFN prepends `k = 4` learned aggregation tokens. The augmented sequence has shape `(p + k) x 128`. After the final aggregation-token cross-attention block, only the four aggregation-token positions are retained, giving a `4 x 128` representation. Flattening this representation gives a 512-dimensional row embedding for the ICL transformer.
+
+### ICL Interpretation
+
+> A useful intuition is that unknown rows retrieve information from labeled context rows that are similar in a learned embedding space. However, the ICL transformer is not simply KNN or kernel smoothing. Across 24 blocks, learned cross-attention, query scaling, residual connections, and MLP sublayers repeatedly update the row embeddings before the output decoder computes class probabilities.
+
+### Context-Size Diagnostic Caveat
+
+> The context-size experiment is an exploratory diagnostic. Because it uses the held-out test set, it should not be treated as an independent validation study. A cleaner protocol would use a validation split for this diagnostic and reserve the test set for the final model comparison.
+
+Those five changes would repair the largest conceptual and mathematical ambiguities while preserving most of the current section.
