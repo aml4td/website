@@ -61,6 +61,22 @@ long_grid <-
 
 z_mat <- outer(x_seq, y_seq, fn)
 
+# The search paths never go below y = -0.25 or to the left of the starting
+# point at x = 2, so the path plots use their own grid that leaves out those
+# parts of the surface. The full grid above is still needed for the stationary
+# points.
+path_x_min <- 1.5
+path_y_min <- -0.25
+path_x_seq <- seq(path_x_min, 10, length.out = 200)
+path_y_seq <- seq(path_y_min, 1, length.out = 200)
+
+path_grid <-
+  crossing(
+    x = path_x_seq,
+    y = path_y_seq
+  ) |>
+  mutate(res = map2_dbl(x, y, fn))
+
 grid_bst <-
   loss_grid |>
   slice_min(res) |>
@@ -84,9 +100,9 @@ stationary <-
 base_sgd_plot <- function(dat, title = "SGD") {
   dat |>
     ggplot(aes(x, y)) +
-    geom_tile(data = loss_grid, aes(fill = res), show.legend = FALSE) +
+    geom_tile(data = path_grid, aes(fill = res), show.legend = FALSE) +
     geom_contour(
-      data = loss_grid,
+      data = path_grid,
       aes(z = res),
       bins = 10,
       alpha = 1 / 4,
@@ -102,7 +118,8 @@ base_sgd_plot <- function(dat, title = "SGD") {
     geom_point(data = grid_bst, cex = 2, pch = 1, col = "grey50") +
     scale_fill_gradient(low = "white", high = "grey50") +
     scale_color_brewer(palette = "Dark2") +
-    coord_fixed(ratio = 5) +
+    # ratio = x range / y range of path_grid, which keeps the panels square
+    coord_fixed(ratio = (10 - path_x_min) / (1 - path_y_min)) +
     labs(
       title = title,
       x = expression(theta[1]),
