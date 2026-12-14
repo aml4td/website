@@ -157,46 +157,6 @@ basic <- function(prm, iter = 500, rate = 0.1, sched = "constant", ...) {
     mutate(schedule = sched, epoch = row_number() - 1)
 }
 
-adagrad <- function(prm, iter = 500, rate = 0.1, sched = "constant", ...) {
-  eps <- 0.0001
-
-  .prm <- matrix(NA_real_, ncol = 2, nrow = iter + 1)
-  .prm[1, ] <- prm
-
-  .loss <- rep(NA_real_, iter + 1)
-  .loss[1] <- fn_p(prm)
-  grd <- deriv_1(prm)
-  grd_run <- rep(0, 2)
-
-  .rate <- rate
-  for (i in 1:iter) {
-    if (prm[1] < 0 | prm[1] > 10 | prm[2] > 1 | prm[2] < -1) {
-      break()
-    }
-
-    if (sched == "step") {
-      .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "cyclic") {
-      .rate <- brulee::schedule_cyclic(i, ...)
-    } else if (sched == "decay") {
-      .rate <- brulee::schedule_decay_time(i, ...)
-    }
-
-    grd_run <- grd_run + grd^2
-    .update <- grd / (eps + sqrt(grd_run))
-    prm <- prm - .rate * .update
-    .prm[i + 1, ] <- prm
-    .loss[i + 1] <- fn_p(prm)
-    if (is_conv(.loss, i, 1e-6)) {
-      break()
-    }
-  }
-
-  prm_df <- .prm
-  colnames(prm_df) <- c("x", "y")
-  prm_df |> as_tibble() |> drop_na() %>% mutate(schedule = sched)
-}
-
 adadelta <- function(
   prm,
   iter = 500,
@@ -332,8 +292,8 @@ adam <- function(
     mo <- momentum_decay * mo + (1 - momentum_decay) * grad
     vel <- velocity_decay * vel + (1 - velocity_decay) * grad^2
 
-    mo_est <- mo / (1 - momentum_decay^(i + 1))
-    vel_est <- vel / (1 - velocity_decay^(i + 1))
+    mo_est <- mo / (1 - momentum_decay^i)
+    vel_est <- vel / (1 - velocity_decay^i)
 
     prm <- prm - .rate / (sqrt(vel_est) + eps) * mo_est
     .prm[i + 1, ] <- prm
@@ -415,7 +375,7 @@ adagrad <- function(
 
     if (sched == "step") {
       .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "constant") {
+    } else if (sched == "cyclic") {
       .rate <- brulee::schedule_cyclic(i, ...)
     } else if (sched == "decay") {
       .rate <- brulee::schedule_decay_time(i, ...)
@@ -448,7 +408,7 @@ rms_prop_nesterov <- function(
   sched = "constant",
   ...
 ) {
-  eps <- 1e-0
+  eps <- 1e-08
   .prm <- matrix(NA_real_, ncol = 2, nrow = iter + 1)
   .prm[1, ] <- prm
 
@@ -465,16 +425,18 @@ rms_prop_nesterov <- function(
 
     if (sched == "step") {
       .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "constant") {
+    } else if (sched == "cyclic") {
       .rate <- brulee::schedule_cyclic(i, ...)
     } else if (sched == "decay") {
       .rate <- brulee::schedule_decay_time(i, ...)
     }
 
-    prm_step <- prm - momentum * delta
+    # delta already points downhill, so the look-ahead adds it
+    prm_step <- prm + momentum * delta
     grad <- deriv_1(prm_step)
     running <- decay * running + (1 - decay) * grad^2
-    prm <- prm + (momentum * delta) - (rate / sqrt(running + eps) * grad)
+    delta <- (momentum * delta) - (.rate / sqrt(running + eps) * grad)
+    prm <- prm + delta
     .prm[i + 1, ] <- prm
     .loss[i + 1] <- fn_p(prm)
     if (is_conv(.loss, i, 1e-6)) {
@@ -662,6 +624,7 @@ adagrad_res <-
 rms_prop_saddle_constant <-
   rms_prop_nesterov(
     point_saddle,
+    rate = 0.01,
     sched = "constant"
   ) |>
   mutate(start = "mid", rate = 0.001)
@@ -669,6 +632,7 @@ rms_prop_saddle_constant <-
 rms_prop_corner_constant <-
   rms_prop_nesterov(
     point_corner,
+    rate = 0.01,
     sched = "constant"
   ) |>
   mutate(start = "corner")

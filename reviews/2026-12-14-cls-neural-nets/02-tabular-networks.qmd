@@ -1,0 +1,222 @@
+---
+title: "Technical review: normalization, residual networks, and attention"
+date: 2026-12-14
+format:
+  html:
+    toc: true
+    embed-resources: true
+---
+
+This document covers L1177 to L2200 of `chapters/cls-neural-nets.qmd`. See `00-summary.qmd` for the scope and the meaning of the tags E, M, and A. Findings about how AutoInt and SAINT were tuned are in `04-forestation-applications.qmd`.
+
+## In-network normalization
+
+### Duplicated paragraph (M, L1191 to L1192)
+
+The paragraph beginning "For example, `@fig-nnet-hidden-dist` shows" appears twice.
+
+L1189 says large portions of the *parameter* space have values of zero. It should be the *predictor* space.
+
+### Covariate shift (E, L1237)
+
+Batch normalization was proposed to reduce *internal* covariate shift. That is the change in the distribution of a layer's inputs as the parameters of earlier layers are updated during training. It is not a shift between batches.
+
+One practical point is missing. During training, the statistics come from the current mini-batch, so each sample's normalized value depends on the other samples in its batch. This adds noise that acts as regularization, and it becomes unreliable at small batch sizes. That matters here because batch sizes as small as 8 are tuned.
+
+The left-hand side of the equation at L1240 uses $\tilde{H}_J$ where $\tilde{H}_j$ is meant.
+
+### Pre-activation citation and placement (E, L1245)
+
+The pre-activation result is in "Identity mappings in deep residual networks", which is already in the bibliography as `he2016identity`. The text cites `he2016deep`, which used the original ordering.
+
+### RMSNorm (E, L1249)
+
+RMSNorm divides by the root *mean* square, not by the square root of the *sum* of squares:
+
+$$
+\tilde{\boldsymbol{x}} = \frac{\boldsymbol{x}}{\sqrt{\frac{1}{p}\sum_{j=1}^{p} x_j^2}} = \sqrt{p}\,\frac{\boldsymbol{x}}{\lVert\boldsymbol{x}\rVert}
+$$
+
+The text's radius of $\sqrt{p}$ already assumes the mean version. The equivalence with the spatial sign holds for any $\boldsymbol{x}$. Centering around zero is the condition for RMSNorm to match *LayerNorm*, not for it to match the spatial sign. RMSNorm also has a learned scale per dimension.
+
+## Residual networks
+
+### Which side is unrealistic (E, L1286)
+
+The text says the equations on the left-hand side are unrealistic because they assume a constant dimension. The left-hand side is the standard MLP, which has no such constraint. The right-hand side is the one that needs matching dimensions.
+
+### Learned projections on the skip path (A, L1282 and L1290 to L1308)
+
+The gradient argument at L1282 relies on an identity skip. For a block $\boldsymbol{H}_j = f_j(\boldsymbol{H}_{j-1}) + \boldsymbol{H}_{j-1}$, the Jacobian is
+
+$$
+\frac{\partial \boldsymbol{H}_j}{\partial \boldsymbol{H}_{j-1}} = \frac{\partial f_j}{\partial \boldsymbol{H}_{j-1}} + \boldsymbol{I}
+$$
+
+The general block at L1308 puts a learned matrix $\boldsymbol{\Theta}_j$ on every skip path. The Jacobian is then
+
+$$
+\frac{\partial \boldsymbol{H}_j}{\partial \boldsymbol{H}_{j-1}} = \boldsymbol{W}_j^{(2)}\, \text{diag}\left(f_j'\right) \boldsymbol{W}_j^{(1)} + \boldsymbol{\Theta}_j
+$$
+
+The identity term is gone, and so is the guarantee that gradients pass through unchanged. A product of $\boldsymbol{\Theta}_j$ matrices can shrink or grow like any other product of weight matrices. The same applies to the statement that a block "can simply estimate zero for the residual": with a learned $\boldsymbol{\Theta}_j$, a zero residual does not return the input.
+
+In practice, both He et al. and Gorishniy et al. keep the width constant across blocks and use identity skips. A projection is used only where the dimension changes, typically once at the input. The "identity mappings" paper shows that replacing identity skips with other operations hurts.
+
+L1284 says the section follows the formulation in Section 3.2 of Gorishniy et al. That formulation is a linear layer to a common width $d$, followed by blocks of the form
+
+$$
+\boldsymbol{H}_j = \boldsymbol{H}_{j-1} + \boldsymbol{W}_j^{(2)} f_j\left(\boldsymbol{W}_j^{(1)}\, b(\boldsymbol{H}_{j-1})\right)
+$$
+
+with dropout omitted. The bottleneck example with widths (10, 3, 10) and a projection in every block is a different design. A suggestion is to present the identity-skip version as the main form and mention the projection as the special case for a dimension change.
+
+The term "bottleneck" is used for two things: the sequence of layer widths at L1288 and the inner width of a block at L1303.
+
+### Placement of batch normalization (E, L1313)
+
+The equation applies normalization to the linear predictor, $f_1(b(\boldsymbol{W}_1^{(1)}\boldsymbol{x}))$. That is the original placement of Ioffe and Szegedy. L1245 says the chapter follows the pre-activation form, where normalization is applied before the linear combination:
+
+$$
+\boldsymbol{H}_1 = \boldsymbol{W}_1^{(2)}f_1\left(\boldsymbol{W}_1^{(1)}\, b(\boldsymbol{x})\right) + \boldsymbol{\Theta}_1\boldsymbol{x}
+$$
+
+## Attention mechanisms
+
+### Dot products are not non-negative (E, L1345)
+
+The text says the dot product is non-negative. A dot product can be negative. Only its exponential is positive.
+
+### What "scaled" means (E, L1347 to L1353)
+
+Scaled attention refers to dividing by $\sqrt{p}$, not to the use of softmax. The softmax normalization is part of all dot-product attention.
+
+The reason for the divisor is statistical. If the elements of $\boldsymbol{q}$ and $\boldsymbol{k}$ are independent with mean zero and unit variance, then
+
+$$
+\text{Var}\left(\boldsymbol{q}'\boldsymbol{k}\right) = p
+$$
+
+so the scores grow with the dimension. Large scores push the softmax toward a one-hot result, where its gradients are close to zero. Dividing by $\sqrt{p}$ keeps the score variance near one.
+
+### Number of attended values (E, L1360 to L1363)
+
+The left-hand side of the equation has an index $i$ that is summed over on the right. One query produces one attended value, a weighted average over all $n$ entries:
+
+$$
+\mathbb{A}(\boldsymbol{q}) = \sum_{i=1}^{n} \mathbb{a}(\boldsymbol{q}, \boldsymbol{k}_i)\, \boldsymbol{v}_i
+$$
+
+The text says $n$ entries yield $n$ attended values, then describes a single weighted average in the next sentence. There are $n$ attended values only when there are $n$ queries.
+
+Softmax weights are never exactly zero, so "books with non-zero similarities" should be "books with larger similarities".
+
+### Smaller points
+
+- A, L1371: the attention *weights* are not learnable parameters. The projection matrices are. The text clarifies this later, but the sentence as written is incorrect.
+- A, L1400: the equation omits the $\sqrt{m}$ divisor that L1441 says is used.
+- A, L1381: the embedding of each scalar into $m$ dimensions needs column-specific parameters. If the same vector were used for every column, all embeddings would be multiples of one another. The demo script does use column-specific parameters; the text should say so.
+
+## Column-wise attention
+
+### What an MLP cannot do (A, L1411 and L1460)
+
+The text says an MLP uses a fixed set of parameters and so cannot adapt to individual data points, while attention can. After training, attention also has fixed parameters. A ReLU network is also locally adaptive in a real sense: which units are active depends on the input, so each region of the predictor space has its own linear model.
+
+The actual difference is the form of the function. Attention introduces products of feature embeddings, gated by a softmax, which an additive hidden layer has to approximate. The same caution applies to the tree comparison at L1460.
+
+L1411 also says the embedding layers treat each feature independently. That is true for the token embeddings in AutoInt and SAINT. It is not true in the demo that follows, where the tokens are hidden units that already mix both predictors. The text should say the demo differs from the real models in this way.
+
+### Interactions (E, L1453)
+
+The paragraph argues that column attention does not really learn interactions, because the outcome plays no direct role in computing the attention weights.
+
+That argument proves too much. The outcome is not part of the forward pass for any term in any model. A product term $x_1 x_2$ in a logistic regression does not involve the outcome either; its coefficient is estimated from the outcome. The same is true of the attention parameters.
+
+In the statistical sense, an interaction is a non-additive effect of two or more predictors. The attended embedding for column $j$ is
+
+$$
+\boldsymbol{z}^{(j)} = \sum_{j'=1}^{p} \frac{\exp\left(\boldsymbol{e}_j'\boldsymbol{W}_q\boldsymbol{W}_k'\boldsymbol{e}_{j'} / \sqrt{m}\right)}{\sum_{j''}\exp\left(\boldsymbol{e}_j'\boldsymbol{W}_q\boldsymbol{W}_k'\boldsymbol{e}_{j''} / \sqrt{m}\right)}\, \boldsymbol{W}_v'\boldsymbol{e}_{j'}
+$$
+
+The score is a bilinear form in the embeddings of columns $j$ and $j'$, and it multiplies the value from column $j'$. This is a non-additive function of pairs of features, with parameters trained on the outcome. That is an interaction. The name AutoInt stands for automatic feature interaction learning.
+
+The defensible claim is narrower: the attention weights themselves are not a measure of interaction strength with the outcome, and should not be read as one.
+
+### The demo and its description (M, L1463 to L1473)
+
+The text and `R/col_att_demo.R` disagree.
+
+| Item | Text | Script |
+|:-----|:-----|:-------|
+| Batch normalization | Applied to the 4 hidden units | Not present |
+| Embedding | Not described | $\tanh(h_j \boldsymbol{w}_j + \boldsymbol{b}_j)$ with column-specific $\boldsymbol{w}_j$, $\boldsymbol{b}_j$ |
+| Output | $C = 2$ outputs with softmax | One logit with a sigmoid |
+| Learning rate | 0.05 | 0.01 |
+| Early stopping | 5 epochs | 20 epochs |
+| Epochs to converge | "After epochs" (number missing) | Recorded as `best_epoch` |
+
+The tanh matters for the interpretation, because the tokens entering attention are bounded nonlinear functions of the hidden units.
+
+### Notation for the attended values (A, L1507 to L1634)
+
+Three notations collide.
+
+- $\boldsymbol{A}_i$ is the attention matrix for sample $i$ in the derivation. From L1507, $A_j$ means "the updated embedding $j$".
+- The derivation has $p = 4$ attended embeddings $\boldsymbol{Z}^{(j)}$, each of dimension $m = 2$. The table caption and L1632 refer to "the two attended embeddings $Z_1$ and $Z_2$".
+- L1579 lists the cell $(H_4, A_4)$ under two different descriptions.
+
+A consistent scheme would be to keep $\boldsymbol{A}$ for the weights, label the table rows by the query column $j$, and write the attended values as $z_{j,1}$ and $z_{j,2}$.
+
+The footnote at L1632 notes that $z_{j,2} \approx 1.42\, z_{j,1}$ for every $j$. Since $\boldsymbol{Z} = \boldsymbol{A}\boldsymbol{E}\boldsymbol{W}_v$, a fixed ratio across all columns and all locations means the fitted $\boldsymbol{W}_v$ has rank one. That is a more precise statement than "the model has learned a linear dependency".
+
+## Multi-head attention and AutoInt
+
+The parameter counts at L1694 to L1721 are correct.
+
+| Location | Tag | Problem |
+|:---------|:----|:--------|
+| L1749 | M | `decay_time` is relabelled as "Decay (expo)". The script excludes exponential decay, so the label should be inverse or time decay. |
+| L1792 | M | The column named "Mean Actual Epochs" is computed with `median()`. |
+| L1873 | M | "A dimension of" prints `num_attn_heads`. It should print `num_attn_feat`. |
+
+## Row-wise attention
+
+### Direction of column and row attention (E, L1887 to L1892)
+
+The bullets say that column attention is computed per feature and across samples, and that row attention is computed per sample and across features. Both are reversed, and they contradict L1403 and L1413.
+
+| Type | Units that attend to each other | Computed separately for each | Attention matrix |
+|:-----|:--------------------------------|:-----------------------------|:-----------------|
+| Column | The $p$ features | Sample | $p \times p$ |
+| Row | The $n$ samples in the batch | Batch | $n \times n$ |
+
+It is also worth stating how SAINT forms the row tokens: each sample's $p \times m$ embeddings are concatenated into one vector of length $pm$, and those vectors attend to one another. The value 170 in the parameter list comes from this.
+
+### Direction in the example (M, L1962)
+
+The code computes the dot product of each batch point with the landmark and applies the softmax over the batch. Those are the weights for the landmark as the *query*, attending to the batch points as keys. The text describes them as how much each batch sample attends to the landmark. The raw scores are symmetric here, but the softmax normalizes per query, so the direction matters.
+
+The example also shows that dot-product attention on raw features favors points with a large norm in the same direction, not nearby points. The footnote says so. That sits uneasily with the framing question about which rows are "most similar to me". A sentence noting that the learned projections and the normalization layers shape what "similar" means would close the gap.
+
+### SAINT description (M and A, L2008 to L2082)
+
+| Location | Tag | Problem |
+|:---------|:----|:--------|
+| L2008 | A | The paragraph says SAINT differs from AutoInt by producing the same number of embeddings for categorical and numeric predictors. AutoInt does that too. The difference is the per-feature MLP for numeric predictors. The target token is mentioned twice. |
+| L2012 to L2017 | M | The steps describe normalization after each residual (post-norm, as in the paper). The itemization at L2068 to L2075 shows normalization before attention (pre-norm). |
+| L2015 | A | Step 4 is a feed-forward MLP with a hidden layer, not a linear operation. |
+| L2063 | M | "29 country levels … 290 parameters" should be 39 county levels and 390 parameters. The total of 1,426,412 only reconciles with 390. |
+| L2067 | M | "Output dimension 26" is left over from the AutoInt list. |
+| L2075 | M | The row feed-forward maps 170 dimensions to 170, not to 10. |
+
+About 98% of the 1.4 million parameters are in the row-attention path, for a training set of 4,832 rows. That is worth a sentence, since the original SAINT relies on pretraining and data augmentation to cope with small data sets.
+
+### The `[cls]` token (A, L2025)
+
+The token is a learned constant vector. It is the same for every row and carries no information about the outcome of any row. It is a slot where the network can accumulate a summary of the other tokens.
+
+Two consequences follow.
+
+- The footnote comparing it with effect encodings is misleading. Effect encodings use outcome values for each category. The token does not use outcome values at all.
+- The name "target token" suggests supervision. At L2718 the chapter renames the same device "aggregation tokens" for TabPFN, specifically to avoid that connotation. One name should be used in both places. The abbreviation CLS stands for "classification" and comes from BERT; it is not an abbreviation for the target classes.

@@ -1,0 +1,165 @@
+---
+title: "Technical review: application to the forestation data"
+date: 2026-12-14
+format:
+  html:
+    toc: true
+    embed-resources: true
+---
+
+This document covers how the models in `chapters/cls-neural-nets.qmd` were applied to the forestation data. See `00-summary.qmd` for the scope and the meaning of the tags E, M, and A. The specific performance values were not the focus, since the tuning results are due to be regenerated. The focus is on what the scripts do, whether the text describes them correctly, and what to change before rerunning.
+
+The training set has 4,832 rows, 16 predictors, and 39 counties. Resampling is 10-fold spatial block cross-validation.
+
+## Multilayer perceptrons (L870 to L1075)
+
+### Text versus script (M)
+
+| Item | Text | `R/forested_mlp.R` |
+|:-----|:-----|:-------------------|
+| Optimizer (L922) | AdamW | `optimizer = "SGD"` |
+| Early stopping (L922) | 5 epochs | `stop_iter = 10` |
+| Object and workflow names | | `mlp_adam_spec`, `1L_AdamW`, `2L_AdamW` |
+
+The names in the script suggest the optimizer was changed without renaming. The text should match whichever is used in the rerun. If AdamW is used, the `momentum` parameter should be dropped from the grid unless brulee maps it to one of Adam's coefficients, which is worth confirming.
+
+### PCA with all components (A, L909 and L971)
+
+The recipes use `step_pca(..., threshold = 1)` and then renormalize the components. With every component kept, PCA is a rotation and no information is removed. The first explanation at L971, that the components are unsupervised, cannot account for worse results on its own.
+
+What does change is the scale. Renormalizing gives every component unit variance, including the last ones, which had very little variance to begin with. If those directions are mostly noise, the noise is inflated to the same scale as the signal. The second explanation at L971 is close to this, but the mechanism is the rescaling, and it is worth naming it as whitening.
+
+The effect-encoding recipes always include the orderNorm transformation. The list at L906 does not say so, although the figure labels do.
+
+### Epoch cap, batch size, and learning rate (A, L1073)
+
+Training is capped at 25 epochs. The number of parameter updates in that budget depends on the batch size.
+
+| Batch size | Updates per epoch | Updates in 25 epochs |
+|-----------:|------------------:|---------------------:|
+| 8 | about 510 | about 12,800 |
+| 64 | about 64 | about 1,600 |
+| 256 | about 16 | about 400 |
+
+These counts assume about 4,100 rows in each analysis set and ignore any rows that brulee holds out for early stopping, which would lower them further. The learning rate range extends down to $10^{-4}$. A candidate with a large batch and a low rate cannot move far from its starting values in 400 updates.
+
+The observation that low constant rates work "as long as … the batch sizes were fairly small" is therefore confounded with the number of updates. It does not show that small batches are better for these data. A higher epoch cap, with early stopping left to decide, would separate the two.
+
+### Smaller points
+
+- M, L1075: `mtr_cor` is computed with `cor()` at its default, which is the Pearson correlation. The text calls it a rank correlation. `brier_param_cor` does use Spearman.
+- A, L1075: an area under the ROC curve of 0.94 shows that the classes are well separated. It says nothing about whether the probability estimates are accurate. The Brier score addresses that.
+- M, L958 to L959: `qnorm(0.05)` is negative, so `lower` is the upper limit and `upper` is the lower limit. The error bars still draw.
+- M, L1073: "a pool of 300" is hard-coded, while L924 computes the count.
+
+### Selection optimism in the final comparison (A, L3155)
+
+The MLP entry in the final comparison is the best of 300 candidates. The standard error of each resampled Brier score is about 0.007, and the leading candidates differ in the third decimal place. The minimum of 300 noisy estimates is optimistic. TabPFN and TabICL are each the best of about ten. The comparison is therefore tilted toward the MLP, and a sentence acknowledging this would be appropriate.
+
+## AutoInt and SAINT (L1755 to L2200)
+
+### Optimizer settings (A)
+
+Both scripts use SGD with momentum and no penalty.
+
+| Setting | AutoInt | SAINT |
+|:--------|:--------|:------|
+| Optimizer | SGD | SGD |
+| Learning rate | $10^{-2}$ to $10^{-0.1}$ (0.01 to 0.79) | $10^{-2.5}$ to $10^{-0.5}$ (0.003 to 0.32) |
+| Momentum | 0.5 to 0.99 | 0.5 to 0.95 |
+| Penalty | 0 | 0 |
+| Batch size | 16 to 512 | 16 to 512 |
+| Maximum epochs | 50 | 50 |
+| Candidates | 25 | 25 |
+| Tuning parameters | 10 | 13 |
+
+With momentum, the effective step is about $\alpha/(1 - \phi)$. A rate of 0.46 with momentum of 0.99, which is one of the AutoInt candidates, gives an effective step near 46. That candidate has a Brier score of 0.206. The failed candidates at the bottom of both result sets are consistent with divergence, not with anything about the architectures.
+
+Attention-based models are usually trained with AdamW, a learning rate between about $10^{-4}$ and $10^{-2}$, and some weight decay. The remark at L1772 that lower learning rates doing better is "somewhat surprising" is the expected behavior.
+
+L2168 says the SAINT parameter ranges were the same as for AutoInt. The learning rate and momentum ranges differ.
+
+### What the results can support (A, L1770 to L1772 and L2170)
+
+The best candidates are within noise of one another.
+
+| Model | Best Brier | Std. error | Candidates within one std. error of the best |
+|:------|-----------:|-----------:|---------------------------------------------:|
+| AutoInt | 0.0796 | 0.0069 | 12 of 25 |
+| SAINT | 0.0778 | 0.0066 | 16 of 25 |
+| MLP | 0.0789 | 0.0066 | not counted |
+
+With 25 candidates in 10 or 13 dimensions, each marginal panel in the tuning figures mixes the effect of one parameter with nine or twelve others. Statements such as "six or more attention heads are useful" or "fewer embedding dimensions are preferred" are not supported at this sample size. Two options for the rerun are to fix several parameters at conventional values and tune the rest, or to use many more candidates with a racing method.
+
+### Text and code errors (M)
+
+| Location | Problem |
+|:---------|:--------|
+| L2172 | The SAINT paragraph prints `autoint_best$mean`. The reader sees 0.0796 where 0.0778 is meant. The claim of a "slight edge" is attached to the wrong number. |
+| L2172 | "each with … and a dimension of and had" is missing a value. |
+| L2168 | "as was the type of attention" is garbled. Attention type is a SAINT-only parameter. |
+| L2185 | The filter `mean < 0.10` removes 6 of 25 candidates. "Several" understates a quarter of the grid. |
+
+### Row attention at prediction time (A)
+
+The SAINT script sets `row_attention_on_predict = TRUE`. During resampling, the assessment set is then predicted with its rows attending to one another. Two problems follow.
+
+- The resampling scheme uses spatial blocks, so the assessment rows are spatial neighbors of one another. Letting them share information gives each row access to its neighbors' predictor values. A deployed model that predicts one location at a time would not have this. The resampled Brier score for the row-attention candidates may be optimistic for that use.
+- The training batches have 16 to 512 rows, while an assessment set has about 480. The amount of context differs between training and prediction for most candidates.
+
+The text at L2002 explains that predictions depend on the collection of rows predicted together. It should also say which choice was made for these results, and why. It would be informative to report the same candidates with row attention disabled at prediction.
+
+### Batch size and row attention (A, L2170)
+
+The text notes that batch sizes of 25 or fewer did not perform well. With row attention, the batch is the context: a row can only attend to the other rows in its batch. Small batches give little to attend to. This is a property of the method and deserves an explanation in the text.
+
+## In-context learning rate (L2802 to L2917)
+
+- A: the experiment uses the test set, which the footnote acknowledges. If the test set is later used for the final assessment of one of these models, it has already been used to study that model.
+- M: the quantile regression for the TabPFN Brier score uses 3 degrees of freedom for the spline. The other three fits use 5.
+- A: see `03-foundational-models.qmd` on why the agreement between the two models is expected.
+
+## Ensemble variation (L2946 to L3020)
+
+### The two panels measure different quantities (A)
+
+The chunk at L2987 to L2998 computes a standard deviation of logits within groups defined by model, row, and number of estimators.
+
+| | TabPFN | Bagged trees |
+|:--|:-------|:-------------|
+| Source | `R/pfn_ensemble_noise.R`, one file for each ensemble size | `bagging-var` chunk |
+| Values in each group | The individual member estimates within one ensemble | 12 replicate predictions of the whole ensemble |
+| What the standard deviation estimates | Member-to-member variation, $\sigma$ | Variation of the ensemble average |
+| Expected change with size $B$ | None | Decreases, roughly as $1/\sqrt{B}$ |
+| Data predicted | Test set | Training set (resubstitution) |
+
+This reading is based on the code. The TabPFN files have one row for each data point and estimator, and no replicate index.
+
+If that reading is right, the flat TabPFN curves are flat by construction. A member-level standard deviation does not change when more members are added. The bagging curves fall because the standard deviation of an average falls. The statement at L2946 that "there is no meaningful shift in variation as ensemble members are added" and the conclusion at L3020 do not follow from this figure.
+
+The bagged trees are also predicted on their own training data. Many of those probabilities are exactly 0 or 1, and the code clips the infinite logits to $\pm 10$. The two panels are on different data and different scales.
+
+### A comparison that would answer the question (A)
+
+The question is whether averaging helps. Using the variance formula in `03-foundational-models.qmd`, the answer depends on the member-level standard deviation and the correlation between members. Either of these would be a fair comparison.
+
+- Compute the same quantity for both models: the standard deviation across replicate ensembles of size $B$, on the same held-out rows. For TabPFN this needs replicate ensembles with different seeds at each size.
+- Compare the member-level standard deviation directly: individual TabPFN estimators against individual trees, on the same held-out rows. A small value for TabPFN is the evidence that there is little variance to average away.
+
+The tuning results at L3082 already support the conclusion that ensembling buys little here. That evidence is sound, and the section could lean on it.
+
+## Checklist before regenerating results
+
+| Item | Action |
+|:-----|:-------|
+| MLP optimizer | Decide between SGD and AdamW; make the text, object names, and workflow ids agree. |
+| MLP early stopping | Make the text match `stop_iter`. |
+| MLP epoch cap | Raise it so that low-rate, large-batch candidates are not under-trained. |
+| MLP PCA | Reword the explanation in terms of whitening. |
+| AutoInt and SAINT optimizer | Consider AdamW with weight decay and a lower learning rate range. |
+| AutoInt and SAINT grid | Fix some parameters or use more candidates. |
+| SAINT prediction | Report results with and without row attention at prediction. |
+| SAINT text | Print `saint_best$mean`; fix the missing inline values. |
+| AutoInt text | Print `num_attn_feat`; fix the scheduler label. |
+| Ensemble figure | Compute the same quantity for both models, on held-out data. |
+| Toy optimizer figure | Fix `rms_prop_nesterov()` and `adagrad()` in `R/setup_2D_GD.R`. |

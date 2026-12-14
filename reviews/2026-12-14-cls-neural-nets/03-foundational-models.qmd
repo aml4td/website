@@ -1,0 +1,134 @@
+---
+title: "Technical review: foundational models"
+date: 2026-12-14
+format:
+  html:
+    toc: true
+    embed-resources: true
+---
+
+This document covers L2204 to L3082 of `chapters/cls-neural-nets.qmd`. See `00-summary.qmd` for the scope and the meaning of the tags E, M, and A. The TabPFN description was compared with `tabpfn/architectures/tabpfn_v3.py` from the installed package (version 8.1.0). Findings about the forestation experiments in this section are in `04-forestation-applications.qmd`.
+
+## Prior-fitted networks
+
+### What is being approximated (A, L2246 and L2260)
+
+The text says a prior-fitted network approximates "the posterior of a Bayesian model". The more precise statement is that it approximates the *posterior predictive distribution*: the distribution of a new outcome given its predictors and the observed data, with the model parameters integrated out.
+
+The theoretical justification can be stated in one line. Let $D$ be a data set drawn from the prior, $(\boldsymbol{x}, y)$ a held-out point from the same draw, and $q_{\boldsymbol{\theta}}$ the network. Then
+
+$$
+E\left[-\log q_{\boldsymbol{\theta}}(y \mid \boldsymbol{x}, D)\right] = E\left[\text{KL}\left(p(\cdot \mid \boldsymbol{x}, D)\,\Vert\, q_{\boldsymbol{\theta}}(\cdot \mid \boldsymbol{x}, D)\right)\right] + \text{constant}
+$$
+
+so minimizing cross-entropy over simulated data sets minimizes the expected divergence between the network output and the true posterior predictive distribution under that prior. The Gaussian process experiments are an empirical check in a case where the exact answer is available. They are not the proof.
+
+### TabICL training details (A, L2262)
+
+I could not verify "a batch size of 4, with each batch containing 1,024 data points". My recollection is a batch of 512 data sets, processed in micro-batches of 4, with each data set having 1,024 rows in the first stage. This is from memory and should be checked against Appendix E.1 of the paper.
+
+## TabPFN version 3 architecture
+
+### Claims that match the source
+
+| Claim | Location | Source |
+|:------|:---------|:-------|
+| Group size $g = 3$ with shifts of $2^i$ | L2441 to L2449 | `feature_group_size = 3`; `torch.roll(..., shifts=-(2**i))` |
+| Indicators of $-2$, $+2$, $+4$ | L2428 to L2431 | `_NAN_INDICATOR = -2.0`, `_NEG_INFINITY_INDICATOR = 4.0` |
+| 128 inducing points, 8 heads | L2354, L2687 | `dist_embed_num_inducing_points = 128`, `dist_embed_num_heads = 8` |
+| Query multiplier from two MLP submodels | L2689 | `SoftmaxScalingMLP` with `base_mlp` and `query_mlp` |
+| One-hot values, average over heads | L2788 to L2792 | `ManyClassDecoder.forward()` |
+| Output transformation | L2797 | `torch.log(torch.clamp(p, min=1e-5) + 3e-5)` |
+
+### Parameter counts (M, L2360 to L2409)
+
+All block subtotals are correct. Three bookkeeping issues remain.
+
+- The column aggregator subtotal of 394,632 includes the 8 rotary frequencies, which the list itself labels as fixed and non-learnable. The learned count for that block is 394,624, and the learned total is 53,023,728.
+- The numbered list skips item 6.
+- The labels "QKV projections" with counts of 65,536 and 1,048,576 include a fourth matrix, the output projection. For example, $4 \times 128^2 = 65{,}536$. The AutoInt list has three matrices, so a reader comparing the two will be confused.
+
+### Symbols for token counts and dimensions (E, L2721 to L2743)
+
+The symbol $p_{agg}$ is defined as the aggregation dimension, 512. It is then used where the number of aggregation tokens, $k = 4$, is meant.
+
+| Location | Written | Should be |
+|:---------|:--------|:----------|
+| L2721 | $((p + p_{agg}) \times p_{emb})$ | $((k + p) \times p_{emb})$ |
+| L2739 | all $p + p_{agg}$ token positions | all $k + p$ token positions |
+| L2741 | the reduced set of $p_{agg}$ vectors | the reduced set of $k$ vectors |
+| L2743 | $p_{agg} \times p_{emb} = 512$ | $k \times p_{emb} = 4 \times 128 = 512 = p_{agg}$ |
+
+The number of inducing points is $p_{proto}$ in the list of constants at L2354 and $n_{prot}$ in the text from L2488 onward.
+
+### Attention heads (A, L2687 and L2771)
+
+The text says each head takes 16 features from the full collection of 128. Each head receives the full 128-dimensional input and projects it into its own 16-dimensional subspace. The split is on the output side of the projection matrices, not a subset of the input. The same applies to the "subset size of 64" at L2771.
+
+L2772 says the heads are concatenated before step 5. They are concatenated before the linear operation in step 6.
+
+### The query multiplier (A, L2689)
+
+The source computes
+
+$$
+\boldsymbol{q}_{scaled} = \boldsymbol{q} \odot s_{base}(\log n) \odot \left(1 + \tanh\left(s_{query}(\boldsymbol{q})\right)\right)
+$$
+
+where $s_{base}$ and $s_{query}$ are the two MLP submodels and $n$ is the number of keys. The $\log n$ term is the part that addresses the stated concern: as $n$ grows, a softmax over $n$ scores flattens unless the scores are scaled up. The text omits it.
+
+The sentence "then softmax is used. After this, the row-wise weights are coerced to sum to 1" describes the softmax twice.
+
+### The purpose of feature grouping (A, L2451 to L2453)
+
+The claim that grouping is especially effective for predictors with a natural ordering, such as spectra, is speculative. I believe the TabICL version 2 paper motivates circular-shift grouping differently. The column embedder processes each column separately with shared weights, so two columns with the same marginal distribution receive the same embedding and cannot be told apart. Mixing in values from other columns breaks that tie. This is from memory and should be checked against the paper before the text is changed.
+
+A related point connects two sections. The rotary positional embedding (L2726) and the circular shifts both make the output depend on the order of the columns. That is the reason these models are sensitive to column order, and it is the reason permuting columns across ensemble members (L2940) has any effect. Saying so would tie L2726 to L2940.
+
+### Independence of predictions (A, L2749 to L2752)
+
+In the in-context learning blocks, all rows are queries but only training rows are keys and values. A consequence worth stating is that the prediction for an unknown row does not depend on which other unknown rows are predicted with it. That is the opposite of SAINT's behavior described at L2002, and the contrast is useful.
+
+### Softmax of log-probabilities (A, L2800)
+
+The final step applies softmax to $\eta_{ic} = \log(\max(\hat{p}_{ic}, \epsilon) + 3\epsilon)$. Apart from the $\epsilon$ terms,
+
+$$
+\frac{\exp(\log \hat{p}_{ic})}{\sum_{c'} \exp(\log \hat{p}_{ic'})} = \frac{\hat{p}_{ic}}{\sum_{c'} \hat{p}_{ic'}}
+$$
+
+so the softmax only renormalizes. The log transformation exists so that the head returns logits, which the rest of the software expects for temperature scaling and for averaging across ensemble members. A sentence to that effect would explain a step that otherwise looks redundant.
+
+### The simplified cross-attention illustration (A, L2492 to L2675)
+
+The observation at L2671, that the shifted inducing points take on the correlation structure of the data, has a closed-form explanation that could replace "the result is". With identity projections, the weights for an inducing point $\boldsymbol{\theta}$ are proportional to $\exp(\boldsymbol{\theta}'\boldsymbol{x}_i / \sqrt{2})$. For centered data with covariance $\boldsymbol{\Sigma}$ that is roughly Gaussian, this exponential tilting gives a weighted mean of about $\boldsymbol{\Sigma}\boldsymbol{\theta}/\sqrt{2}$. With the residual connection used in the code,
+
+$$
+\boldsymbol{H}_{prot} \approx \left(\boldsymbol{I} + \boldsymbol{\Sigma}/\sqrt{2}\right)\boldsymbol{\theta}
+$$
+
+so the regular grid is mapped through the data covariance. That also explains the larger variances.
+
+The code comments in the `cross-attention` chunk say "6 prototype points". There are 16. The object `Hd_scaled` is computed and never used.
+
+## TabNet and irrelevant predictors (E, L2923)
+
+The text says TabNet's selection "occurs midway through the network" and is closer to embedding selection. TabNet's masks are applied to the *input features* at each decision step. They are sparse, and they differ by row.
+
+The conclusion in the text still holds, for a different reason. The mask for each step is computed from the features by the network, so a prediction can depend on a predictor through the mask even when that predictor is masked out. The model is not functionally independent of any predictor.
+
+## Similarity of TabPFN and TabICL (A, L2917)
+
+The text calls the two models independent implementations and finds the agreement of their per-sample trajectories remarkable. By the chapter's own description, TabPFN version 3 shares its main design with TabICL: a column-wise embedder with inducing points, a row-wise aggregator with learned tokens and rotary embeddings, and a 512-dimensional in-context learning stack. Both are also trained to approximate a posterior predictive distribution under similar priors, and both are given the same context data. Agreement is the expected result. "Independent" should be softened.
+
+## Ensembling (A, L2940)
+
+Boosting is listed with bagging and random forests as an example of averaging multiple realizations to stabilize a model. Boosting fits models sequentially to reduce bias and does not belong in that list.
+
+The variance of an average of $B$ members, each with variance $\sigma^2$ and pairwise correlation $\rho$, is
+
+$$
+\rho\,\sigma^2 + \frac{(1 - \rho)\,\sigma^2}{B}
+$$
+
+Stating this once would give the section a criterion. Ensembling helps when the member-level variance $\sigma^2$ is large and $\rho$ is small. The relevant comparison between TabPFN and bagged trees is the size of $\sigma$, not how a summary changes with $B$. See `04-forestation-applications.qmd` for the problem with the figure.

@@ -1,0 +1,253 @@
+---
+title: "Technical review: multilayer perceptrons, training, and optimization"
+date: 2026-12-14
+format:
+  html:
+    toc: true
+    embed-resources: true
+---
+
+This document covers L94 to L868 of `chapters/cls-neural-nets.qmd`. See `00-summary.qmd` for the scope and the meaning of the tags E, M, and A.
+
+## Architecture and activation functions
+
+### Feed-forward networks and residual networks (E, L116 to L118)
+
+The note box says that residual networks are a counterexample to feed-forward models. They are not. A skip connection passes a value forward to a later layer; nothing is fed back. Residual networks are feed-forward but are not strictly layered, which is why they are not multilayer perceptrons. The phrase "feedback loops where future units connect to units in previous layers" describes recurrent networks.
+
+The second example should read "long short-term memory".
+
+### Softmax index (A, L161)
+
+The same index is used for the term and for the sum. Use a separate summation index:
+
+$$
+\pi_{k} = \frac{\exp(Y_{k})}{\sum\limits_{k'=1}^C \exp(Y_{k'})}
+$$
+
+### Vanishing gradients (E, L244)
+
+The text attributes vanishing gradients to repeated multiplication of activation values that lie in $[0, 1]$. Activations in successive layers are not multiplied together. The mechanism is in backpropagation, where the gradient with respect to an early layer is a product of per-layer Jacobians:
+
+$$
+\frac{\partial \psi}{\partial \boldsymbol{H}_1} = \left[\prod_{\ell = 2}^{L} \boldsymbol{W}_\ell' \, \text{diag}\left(\sigma'(\boldsymbol{z}_\ell)\right)\right] \frac{\partial \psi}{\partial \boldsymbol{H}_L}
+$$
+
+where $\boldsymbol{z}_\ell$ is the linear predictor for layer $\ell$. For the logistic function, $\sigma'(z) = \sigma(z)(1 - \sigma(z)) \le 1/4$, and the derivative is close to zero when the unit is saturated. A product of many such terms shrinks geometrically. The reference to naive Bayes at this point is about a different phenomenon and should be dropped.
+
+### Tanhshrink (E, L246 and `fig-sigmoid-activations`)
+
+Tanhshrink is $x - \tanh(x)$. It is unbounded, and near zero it behaves like $x^3/3$. It is not sigmoidal, either in the neighborhood of zero or overall. It should be moved out of the "sigmoidal" figure or the figure caption should change.
+
+### Smaller points
+
+- A, L248: activation functions act on a linear combination of the *inputs*, not "of parameters".
+- A, L271: ReLU reduces the vanishing-gradient problem but introduces "dead" units whose gradient is exactly zero. GELU and SiLU are also non-monotone. One sentence on each would complete the picture.
+- A, L339 to L400: the displayed equations label the linear predictors as $H_1, \ldots, H_4$, but $H_\ell$ was defined as the post-activation value. Either wrap the right-hand side in $\sigma(\cdot)$ or use a different symbol for the linear predictor.
+
+### Judging hidden units by their input slopes (A, L402 and L475)
+
+ReLU networks have a scaling symmetry. For any $c > 0$,
+
+$$
+\boldsymbol{W}_2 \, \text{relu}(\boldsymbol{W}_1 \boldsymbol{x}) = \left(\boldsymbol{W}_2 / c\right) \text{relu}\left(c\,\boldsymbol{W}_1 \boldsymbol{x}\right)
+$$
+
+so the magnitude of a hidden unit's incoming slopes is not identified on its own. A unit's effect depends on the product of its incoming and outgoing coefficients. The ranking at L402 is also hard-coded prose that can go stale when the fit changes, while L475 is computed.
+
+### The class boundary in the output layer (E, L491, L533, and the alt text at L502)
+
+For two classes, the softmax probability depends only on the difference of the outputs:
+
+$$
+\pi_1 = \frac{1}{1 + \exp\left(-(Y_1 - Y_2)\right)}
+$$
+
+The class boundary is where $Y_1 = Y_2$. It is not the zero contour of either output. The text and the alt text both describe the zero contour as the class boundary. Plotting $Y_1 - Y_2$ with its zero contour would make the figure consistent with `fig-nnet-ex`.
+
+## Training and optimization
+
+### Properties of the loss surface (A, L541 to L545)
+
+- ReLU networks are continuous. They are not differentiable everywhere. "May not be smooth or continuous" overstates the problem.
+- The loss is non-convex with a single hidden layer, not only as layers are added. Hidden units can be permuted without changing the fit, so there are always multiple equivalent optima in the parameter space, and no optimum is unique.
+- The result of Baldi and Hornik applies to networks with *linear* activations. "Under some conditions" hides the condition that matters.
+- Gradient descent with a small step does not move toward increasing loss near a saddle point. It slows down because the gradient is small. Newton's method is the one attracted to saddle points and maxima, because it solves for a stationary point of the local quadratic. This is the main point of Dauphin et al.
+
+The last item conflicts with L589, which says second-order methods are generally preferred. For non-convex problems, the Hessian is not positive definite and a raw Newton step can increase the loss.
+
+### Hessian eigenvalues (E, L862)
+
+The signs are reversed. At a stationary point:
+
+| Eigenvalues of $H$ | Type |
+|:-------------------|:-----|
+| All positive | Minimum |
+| All negative | Maximum |
+| Mixed signs | Saddle point |
+| Some zero, others of one sign | Inconclusive |
+
+The numerical check of the toy surface agrees with this.
+
+| Point | $\theta_1$ | $\theta_2$ | Eigenvalues |
+|:------|-----------:|-----------:|:------------|
+| Maximum | 1.62 | -0.53 | -0.98, -2.85 |
+| Saddle | 1.78 | 0.29 | 23.91, -1.06 |
+| Saddle | 6.89 | -0.33 | 1.95, -8.28 |
+| Minimum | 6.83 | 0.24 | 22.57, 1.91 |
+
+### Gradient descent versus stochastic gradient descent (A, L593 to L618)
+
+The comparison is by epoch. Full-batch gradient descent makes one parameter update per epoch, and SGD with a batch size of 64 makes about 76. Over 100 epochs that is 100 updates against roughly 7,600, and the step-wise rate schedule lowers the rate on an epoch clock for both. The difference in update count is a more direct explanation for the poor gradient descent result than proximity to a saddle point.
+
+The caption and alt text of `fig-optimizers` describe four panels. After L-BFGS is filtered out, three remain.
+
+L614 and L616 repeat the same content about the 76 updates.
+
+### Nesterov momentum (E, L620 and the footnote at L733)
+
+The description says a standard update is computed first. The momentum step is taken first, and the gradient is evaluated at that look-ahead location:
+
+$$
+\begin{align}
+\tilde{\boldsymbol{\theta}}_i &= \boldsymbol{\theta}_i - \phi\, v_{i-1} \notag \\
+v_i &= \phi\, v_{i-1} + \alpha_i\, g(\tilde{\boldsymbol{\theta}}_i) \notag \\
+\boldsymbol{\theta}_{i+1} &= \boldsymbol{\theta}_i - v_i \notag
+\end{align}
+$$
+
+The footnote at L733 says Nesterov momentum is unrelated to the momentum in that section. It is a variant of the same idea; the only difference is where the gradient is evaluated.
+
+### Initialization (E, L632 to L637)
+
+LeCun initialization sets the variance of each parameter to $1/m_{in}$. For a uniform distribution that is
+
+$$
+U\left(\pm\sqrt{3/m_{in}}\right)
+$$
+
+not $\sqrt{2/m_{in}}$. For He initialization, state whether the second argument of $N(0, \cdot)$ is a standard deviation or a variance. The variance is $2/m_{in}$.
+
+| Method | Variance | Uniform limits |
+|:-------|:---------|:---------------|
+| LeCun | $1/m_{in}$ | $\pm\sqrt{3/m_{in}}$ |
+| Glorot | $2/(m_{in} + m_{out})$ | $\pm\sqrt{6/(m_{in} + m_{out})}$ |
+| He | $2/m_{in}$ | $\pm\sqrt{6/m_{in}}$ |
+
+The rationale given at L639 is numerical overflow in the softmax. The reason these schemes exist is to keep the variance of the activations and of the gradients roughly constant across layers. He initialization doubles the variance because ReLU zeroes about half of the units. Random values are also needed to break the symmetry between hidden units.
+
+### Cyclic schedule (E, L670 to L672)
+
+The text says the schedule starts at a maximum and decreases. With the formula as written, at $i = 0$ we get $cycle = 1$ and $x = 1$, so the rate is the minimum $\alpha_0$. It rises to the maximum at $i = r$. This matches `brulee::schedule_cyclic()`, which returns 0.001 at epoch 0 and 0.1 at epoch 5 for a step size of 5.
+
+The symbol $\alpha_0$ is the *initial* rate in the other schedules and the *minimum* rate here. A distinct symbol would help.
+
+### Regularization and dropout (E, L705; A, L701)
+
+Dropout does not use the full set of parameters "in the final training step". All units are used at *prediction* time. To keep the expected activation the same, the activations are rescaled, either by $1/(1 - p_{drop})$ during training or by $(1 - p_{drop})$ at prediction.
+
+With an L~1~ penalty, the loss is non-differentiable wherever any parameter equals zero, not at a single point.
+
+### Early stopping (A, L711)
+
+The text describes stopping after 5 consecutive epochs where the loss worsens. From memory of the brulee source, the counter tracks epochs that fail to improve on the *best* loss so far. A loss that goes up and down without beating the best would trigger a stop under that rule but not under the rule in the text. This is worth confirming against the brulee source before changing the wording.
+
+### Momentum (E, L743; A, L735 to L741)
+
+Larger values of $\phi$ put more weight on *older* gradients, not on recent ones. Unrolling the recursion with a constant rate gives
+
+$$
+v_i = \alpha \sum_{k = 0}^{i - 1} \phi^{k}\, g(\boldsymbol{\theta}_{i - k})
+$$
+
+The weights sum to nearly $1/(1 - \phi)$, so this is not a weighted average. With a steady gradient the effective step approaches
+
+$$
+\frac{\alpha}{1 - \phi}\, g(\boldsymbol{\theta})
+$$
+
+which is a tenfold increase at $\phi = 0.9$ and a hundredfold increase at $\phi = 0.99$. That amplification is the reason for the warning at L769 about large learning rates.
+
+The footnote at L735 should use $\boldsymbol{\theta}_1$.
+
+### AdaGrad (E, L778 to L786)
+
+The upper limit of the sum should be $i$:
+
+$$
+\boldsymbol{v}_i = \sum_{b=1}^{i} g(\boldsymbol{\theta}_b)^2
+$$
+
+The sentence "we want to go far when the slope is large" is the opposite of what AdaGrad does. Elements with large accumulated squared gradients get *smaller* steps. Elements with small or infrequent gradients keep larger steps.
+
+It would help to say once that squares, square roots, and divisions of vectors are elementwise.
+
+### RMSprop with Nesterov momentum (E, L804 to L808)
+
+The displacement $\boldsymbol{\delta}_i$ is defined with a negative sign on the gradient term, so it points downhill. The look-ahead must then add it, and the final update is missing:
+
+$$
+\begin{align}
+\tilde{\boldsymbol{\theta}}_i &= \boldsymbol{\theta}_i + \phi\,\boldsymbol{\delta}_{i-1} \notag \\
+\boldsymbol{v}_i &= \rho\, \boldsymbol{v}_{i-1} + (1 - \rho)\, g(\tilde{\boldsymbol{\theta}}_i)^2 \notag \\
+\boldsymbol{\delta}_{i} &= \phi\,\boldsymbol{\delta}_{i-1} - \frac{\alpha}{\sqrt{\boldsymbol{v}_i + \epsilon}}\, g(\tilde{\boldsymbol{\theta}}_i) \notag \\
+\boldsymbol{\theta}_{i+1} &= \boldsymbol{\theta}_i + \boldsymbol{\delta}_i \notag
+\end{align}
+$$
+
+### The code behind `fig-sgd` (M, `R/setup_2D_GD.R`)
+
+| Location | Problem |
+|:---------|:--------|
+| L442 to L483, `rms_prop_nesterov()` | `delta` is initialized to zero and never updated, so the momentum term is always zero. |
+| L451 | `eps <- 1e-0` sets $\epsilon = 1$. With small squared gradients the denominator is close to 1, so the update is close to plain gradient descent. |
+| L474 | The look-ahead uses `prm - momentum * delta`, the same sign problem as the text. |
+| L477 | The update uses `rate`, not the scheduled `.rate`. |
+| L418 to L419, `adagrad()` | When `sched == "constant"`, the code calls `brulee::schedule_cyclic()`. The AdaGrad panel uses a cyclic rate between 0.001 and 0.1. L838 says it used a constant 0.1. |
+| L160 and L393 | `adagrad()` is defined twice. The second definition is the one used. |
+
+The "RMSprop + Nesterov" panel is therefore a damped plain RMSprop, and the comparison of paths at L810 and L836 should be redone after the fix.
+
+### Adam (A, L833 to L838)
+
+The Adam paper, and the `adam()` function in `R/setup_2D_GD.R`, put $\epsilon$ outside the square root:
+
+$$
+\boldsymbol{\theta}_{i+1} = \boldsymbol{\theta}_i - \frac{\alpha}{\sqrt{\boldsymbol{v}^*_i} + \epsilon}\,\boldsymbol{m}^*_i
+$$
+
+The text puts it inside. Either is used in practice, but the text and the code should agree.
+
+The text says both $\phi$ and $\rho$ typically range within $[0.8, 0.99]$. The usual default for $\rho$ is 0.999.
+
+### AdamW (E, L840 to L850)
+
+The text says that AdamW includes the penalty in the gradient and gives
+
+$$
+g(\boldsymbol{\theta}_i) = \nabla \psi(\boldsymbol{\theta}_{i}) - \lambda \boldsymbol{\theta}_{i}
+$$
+
+This is Adam with an L~2~ penalty, and the sign is also wrong (the L~2~ gradient adds $\lambda\boldsymbol{\theta}_i$). It is exactly what AdamW removes. In the original algorithm listing, the two versions are shown as alternatives.
+
+In AdamW the gradient and both moment estimates use the unpenalized loss:
+
+$$
+\begin{align}
+g(\boldsymbol{\theta}_i) &= \nabla \psi(\boldsymbol{\theta}_{i}) \notag \\
+\boldsymbol{m}_i &= \phi\, \boldsymbol{m}_{i-1} + (1 - \phi)\, g(\boldsymbol{\theta}_i) \notag \\
+\boldsymbol{v}_i &= \rho\, \boldsymbol{v}_{i-1} + (1 - \rho)\, g(\boldsymbol{\theta}_i)^2 \notag
+\end{align}
+$$
+
+and the penalty appears only in the update, which the chapter already has:
+
+$$
+\boldsymbol{\theta}_{i+1} = \boldsymbol{\theta}_i - \alpha_i\left[\frac{\boldsymbol{m}^*_i}{\sqrt{\boldsymbol{v}^*_i} + \epsilon} + \lambda \boldsymbol{\theta}_{i}\right]
+$$
+
+The explanation worth adding is short. With plain SGD, an L~2~ penalty and weight decay are the same thing up to a rescaling of $\lambda$. With an adaptive method, the penalty gradient $\lambda\boldsymbol{\theta}$ is divided by $\sqrt{\boldsymbol{v}}$ along with everything else, so parameters with large gradients are regularized less. Decoupling restores a uniform shrinkage. This also sharpens L703, where "there are cases" should say "for adaptive methods".
+
+### Newton's method and L-BFGS (A, L864 to L866)
+
+L-BFGS does not approximate the Hessian from past gradients alone. It uses the last few pairs of gradient differences and parameter differences to approximate the action of the *inverse* Hessian, and never forms the matrix. Its practical limitation for neural networks is that it needs full-batch (deterministic) gradients; the line search and curvature estimates break down with mini-batch noise.

@@ -12,6 +12,10 @@
 #     -> flatten attended embeddings (4 * m)
 #     -> nn_linear(4 * m, 1)                              (logit)
 #
+# There is a single logit (converted to a probability with a sigmoid), no
+# batch normalization, and one attention head. The chapter's description of
+# the model should match this list.
+#
 # The column-attention block expands each scalar hidden unit h[j] into an
 # m-dimensional embedding e_j, then runs standard self-attention over the 4
 # "column tokens". It returns:
@@ -535,7 +539,36 @@ stopifnot(all(abs(attn_row_sums - 1) < 1e-5))
 
 # ---- 8. Save artifacts ------------------------------------------------------
 
-save(col_att_grid, file = "RData/col_att_demo.RData")
+# The chapter quotes these values in its text. Saving them with the grid keeps
+# the prose in sync with whatever was actually run here.
+#
+# The singular values of W_V are kept because the chapter notes that the two
+# coordinates of each attended embedding are nearly proportional. That happens
+# when W_V is close to rank one (one singular value near zero).
+#   $weight on an nn_linear is its (m, m) parameter matrix.
+#   as.matrix() converts the tensor to a base R matrix so svd() can use it.
+value_weights <- as.matrix(model$attn_block$W_V$weight$detach()$cpu())
+
+# p$shape is the dimension vector of a parameter tensor, so prod() is its
+# number of elements.
+num_parameters <- sum(
+  vapply(model$parameters, function(p) prod(p$shape), numeric(1))
+)
+
+col_att_settings <- list(
+  n_hidden = n_hidden,
+  embedding_dim = embedding_dim,
+  batch_size = batch_size,
+  learn_rate = learn_rate,
+  weight_decay = weight_decay,
+  stop_iter = stop_iter,
+  best_epoch = best_epoch,
+  epochs_run = nrow(all_val_loss),
+  num_parameters = num_parameters,
+  value_singular_values = svd(value_weights)$d
+)
+
+save(col_att_grid, col_att_settings, file = "RData/col_att_demo.RData")
 
 # state_dict() returns an OrderedDict-like list of parameter tensors. Saving
 # the state dict (not the whole module) is the recommended idiom -- it's
