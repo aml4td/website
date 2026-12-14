@@ -11,6 +11,7 @@ knitr:
 #| include: false
 
 source("../R/_common.R")
+source("../R/results_functions.R")
 
 # ------------------------------------------------------------------------------
 
@@ -36,15 +37,13 @@ set_options()
 theme_set(theme_bw())
 daemons(parallel::detectCores())
 
-source("../R/compare_models.R")
-
 cls_mtr <- metric_set(brier_class, roc_auc, pr_auc, mn_log_loss)
 
 # ------------------------------------------------------------------------------
 # load data
 
-load("../RData/forested_data.RData")
-load("../RData/optimizers.RData")
+results_load("forested_data")
+results_load("forested_loss_examples")
 load("../RData/dat_2d.RData")
 
 # ------------------------------------------------------------------------------
@@ -599,7 +598,7 @@ The model was first trained using basic gradient descent. For example, training 
 #| fig-height: 2.8
 #| warning: false
 #| fig-cap: "The loss function, using held-out data, for the same MLP model for four optimization strategies. The lines on each panel represent runs initialized with different random numbers. The profiles are normalized to start from the same initial loss value."
-#| fig-alt: "Faceted line plot with four panels comparing optimization strategies: gradient descent, SGD, SGD with momentum, and one additional method. Each panel shows holdout cross-entropy loss over epochs for five runs with different initializations. Gradient descent shows slow convergence with minimal loss reduction. SGD and SGD with momentum converge faster, with some runs stopping early due to early stopping criteria."
+#| fig-alt: "Faceted line plot with four panels comparing optimization strategies: gradient descent, SGD, SGD with momentum, and one additional method. Each panel shows holdout cross-entropy loss over epochs for five runs with different initializations. Gradient descent shows slow convergence with minimal loss reduction. SGD and SGD with momentum converge faster, with some runs stopping early due to early stopping criteria."  
 
 optimizers |>
   filter(method != "L-BFGS") |>
@@ -610,11 +609,11 @@ optimizers |>
   labs(x = "Epochs", y = "Cross-Entropy (Holdout)")
 ```
 
-When training neural networks, _stochastic_ gradient descent (SGD) is the standard approach. SGD uses randomly allocated _batches_ of training set samples. The gradient search is updated by processing each batch until the entire training set has been used, which marks the end of that _epoch_. In other words, a potentially large number of parameter updates are computed based on a small number of training point samples. The batch size used here was 64 data points. As a result, with this training set size, about 76 gradient updates are performed before the model has seen all the training data. 
+When training neural networks, _stochastic_ gradient descent (SGD) is the standard approach. SGD uses randomly allocated _batches_ of training set samples. The gradient search is updated by processing each batch until the entire training set has been used, which marks the end of that _epoch_. In other words, a potentially large number of parameter updates are computed based on a small number of training point samples. The batch size used here was 29 data points. 
 
-For stochastic gradient descent, we track the process by _epochs_. An epoch is finished when the model has been updated using every data point in the training set. For this analysis, this means there are about 76 parameter updates per epoch. For regular gradient descent and second-order search methods, we'll count their progress as _iterations_ since there are no batches. 
+For stochastic gradient descent, we track the process by _epochs_. An epoch is finished when the model has been updated using every data point in the training set. For this analysis, this means there are about `r floor(nrow(forested_train) / 29)` parameter updates per epoch. For regular gradient descent and second-order search methods, we'll count their progress as _iterations_ since there are no batches. 
 
-As shown in @fig-optimizers, SGD performs far better than plain GD, and although none of them stop early, there is a relatively flat trend after about 20 epochs, where the search does not substantially reduce the loss. In terms of time per epoch, SGD takes much longer than GD at `r  round(optimizer_times$per_epoch[optimizer_times$method == "SGD"], 3)`s. 
+As shown in @fig-optimizers, SGD performs far better than plain GD, and although none of them stop early, there is a relatively flat trend after about 40 epochs, where the search does not substantially reduce the loss. In terms of time per epoch, SGD takes much longer than GD at `r  round(optimizer_times$per_epoch[optimizer_times$method == "SGD"], 3)`s. 
 
 As we'll see in the section below, many extensions to SGD have made it more effective. One improvement is to use _Nesterov momentum_ [@sutskever2013importance]. This initially computes a standard update to the parameters, then approximates the gradient at this position to compute a second prospective step. The actual update that is used is the lookahead position. This technique yields better results than SGD, with several iterations stopping early. However, the training time was longest, using `r round(optimizer_times$per_epoch[optimizer_times$method == "SGD with momentum"], 3)`s per epoch.  
 
@@ -872,8 +871,62 @@ However, if we have a small dataset, a low-to-medium-complexity architecture, or
 #| label: load-forested-mlp
 #| include: false
 
-# Code in R/forested_mlp.R
-load("../RData/forested_mlp.RData")
+# The workflow set is fit by R/model-mlp.R in aml4td/forested_data
+results_load("forested_mlp_res_set")
+
+mlp_ranks <-
+  forested_mlp_res_set |>
+  rank_results(rank_metric = "brier_class")
+
+mlp_best_mtr <-
+  forested_mlp_res_set |>
+  mutate(.metrics = map(result, ~ collect_metrics(.x))) |>
+  select(wflow_id, .metrics) |>
+  unnest(.metrics)
+
+mlp_collect <-
+  forested_mlp_res_set |>
+  mutate(epochs = map(result, ~ collect_extracts(.x))) |>
+  select(wflow_id, epochs) |>
+  unnest(epochs) |>
+  filter(map_lgl(.extracts, ~ inherits(.x, "data.frame"))) |>
+  unnest(.extracts)
+
+epoch_actual <- mlp_collect
+
+mlp_collect <-
+  mlp_collect |>
+  summarize(
+    epoch_min = min(epoch_actual),
+    epoch_max = max(epoch_actual),
+    epoch_mean = mean(epoch_actual),
+    epoch_sd = sd(epoch_actual),
+    num_param = mean(num_param),
+    .by = c(.config, wflow_id)
+  )
+
+brier_and_params <-
+  full_join(mlp_ranks, mlp_collect, by = join_by(wflow_id, .config)) |>
+  filter(.metric == "brier_class") |>
+  # some models failed
+  filter(!is.na(num_param))
+
+best_id <-
+  mlp_ranks |>
+  filter(.metric == "brier_class") |>
+  slice_min(mean, n = 5) |>
+  inner_join(
+    brier_and_params |> select(wflow_id, .config, num_param),
+    by = join_by(wflow_id, .config)
+  ) |>
+  slice_min(num_param, n = 1) |>
+  pluck("wflow_id")
+
+mlp_best_res <-
+  forested_mlp_res_set |>
+  extract_workflow_set_result(id = best_id)
+
+mlp_best_config <- select_best(mlp_best_res, metric = "brier_class")
 
 brier_param_cor <-
   cor(brier_and_params$mean, brier_and_params$num_param, method = "spearman") |>
@@ -922,10 +975,10 @@ AdamW was used to train the models, with a maximum of 25 epochs, but early stopp
 
 A space-filling design with `r num_grid` candidates was evaluated. The six preprocessing schemes listed above were each run with the same model grid, resulting in `r num_configs` candidates to be evaluated. 
 
-@fig-forest-mlp-ranks shows the results for the `r num_configs` candidates. They are ranked by their resampling estimate of the Brier scores, and the figure presents these rankings from best to worst, breaking out the combinations of preprocessing scenarios. While each panel contains models with sufficiently low Brier scores, several trends are evident. The "Indicators" panel represents models that use dummy-variable indicators with no symmetry transformation, and they did not perform well (with or without PCA feature extraction). 
+@fig-forested-mlp-ranks shows the results for the `r num_configs` candidates. They are ranked by their resampling estimate of the Brier scores, and the figure presents these rankings from best to worst, breaking out the combinations of preprocessing scenarios. While each panel contains models with sufficiently low Brier scores, several trends are evident. The "Indicators" panel represents models that use dummy-variable indicators with no symmetry transformation, and they did not perform well (with or without PCA feature extraction). 
 
 ```{r}
-#| label: fig-forest-mlp-ranks
+#| label: fig-forested-mlp-ranks
 #| echo: false
 #| out-width: 95%
 #| fig-width: 9
@@ -1128,7 +1181,7 @@ nonlin_pred <-
   collect_predictions(parameters = mlp_best_config) |>
   dplyr::select(.row, mlp = .pred_Yes) |>
   full_join(
-    forest_knn_pred |> dplyr::select(.row, class, knn = .pred_Yes),
+    forested_knn_pred |> dplyr::select(.row, class, knn = .pred_Yes),
     by = ".row"
   ) |>
   dplyr::select(-.row)
@@ -1150,22 +1203,22 @@ mlp_mtr <-
 
 mlp_brier <- mlp_mtr$mean[mlp_mtr$.metric == "brier_class"]
 knn_brier <-
-  forest_knn_res |>
+  forested_knn_res |>
   collect_metrics() |>
   filter(.metric == "brier_class") |>
   inner_join(
-    forest_knn_best,
+    forested_knn_best,
     by = join_by(neighbors, weight_func, dist_power, prop_terms, .config)
   ) |>
   pluck("mean")
 
 mlp_roc <- mlp_mtr$mean[mlp_mtr$.metric == "roc_auc"]
 knn_roc <-
-  forest_knn_res |>
+  forested_knn_res |>
   collect_metrics() |>
   filter(.metric == "roc_auc") |>
   inner_join(
-    forest_knn_best,
+    forested_knn_best,
     by = join_by(neighbors, weight_func, dist_power, prop_terms, .config)
   ) |>
   pluck("mean")
