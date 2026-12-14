@@ -1394,6 +1394,16 @@ Let's move on to discuss a technique that has had a phenomenal impact on the qua
 load("../RData/col_att_demo.RData")
 location_df <- col_att_grid |> slice(1:3) |> mutate(label = paste(1:3))
 col_att_grid <- col_att_grid |> slice(-(1:3))
+
+col_att_learn_rate <- col_att_settings$learn_rate
+col_att_batch_size <- col_att_settings$batch_size
+col_att_weight_decay <- col_att_settings$weight_decay
+col_att_stop_iter <- col_att_settings$stop_iter
+col_att_best_epoch <- col_att_settings$best_epoch
+col_att_num_param <- col_att_settings$num_parameters
+col_att_sv_ratio <-
+  col_att_settings$value_singular_values[1] /
+  col_att_settings$value_singular_values[2]
 ```
 
 Attention is a technique that can help a neural network focus on relevant parts of the model to make better individual predictions. It computes a relevance score (an "attention weight") for each input based on its context and use it to modify the embeddings. We'll start by discussing the conceptual idea of what attention does, then segue to how we can use it in tabular models^[Many introductions to attention focus on how it can be used in language models and applications such as sentence completion or translation. See @vaswani2017attention or Section 12 of @bishop2023deep for this type of introduction.]. 
@@ -1517,10 +1527,10 @@ Recall that $\mathbb{S}(\cdot)$ conducts a row-wise softmax transformation that 
 Let's demonstrate with $p = 4$ columns. For sample $i$, row $j$ of $\boldsymbol{A}_i$ has four weights showing how the four value embeddings $\boldsymbol{v}_i^{(j')}$ ($j' = 1\ldots 4$) are blended to form column $j$'s attended embedding: 
 
 $$
-\boldsymbol{Z}_i^{(j)} = \sum_{j'=1}^{p} \boldsymbol{A}_i^{(j, j')}\, \boldsymbol{v}_i^{(j')}
+\boldsymbol{z}_i^{(j)} = \sum_{j'=1}^{p} a_i^{(j, j')}\, \boldsymbol{v}_i^{(j')}
 $$
 
-Each $\boldsymbol{Z}_i^{(j)}$ is ($m\times 1$) and is the outgoing embedding for feature $j$. Stacking the $p$ of them gives the attended matrix $\boldsymbol{Z}_i = \boldsymbol{A}_i\boldsymbol{V}_i$ of shape ($p \times m$). With $p = 4$ and $m = 2$, each sample therefore has a $4 \times 4$ attention matrix $\boldsymbol{A}_i$ and a $4 \times 2$ matrix of attended embeddings $\boldsymbol{Z}_i$. 
+Here, $a_i^{(j, j')}$ is the element of $\boldsymbol{A}_i$ in row $j$ and column $j'$. Each $\boldsymbol{z}_i^{(j)}$ is ($m\times 1$) and is the outgoing (i.e., attended) embedding for feature $j$. Stacking the $p$ of them as rows gives the attended matrix $\boldsymbol{Z}_i = \boldsymbol{A}_i\boldsymbol{V}_i$ of shape ($p \times m$). With $p = 4$ and $m = 2$, each sample therefore has a $4 \times 4$ attention matrix $\boldsymbol{A}_i$ and a $4 \times 2$ matrix of attended embeddings $\boldsymbol{Z}_i$. 
 
 As a reminder, the attention weight matrices ($\boldsymbol{W}$'s) are initialized randomly and updated via gradient descent, optimizing the learned similarity over many gradient updates that improve the objective function. Shortly, we'll take the view that we are predicting several different data points after training, using the final estimates of the three $\boldsymbol{W}$ matrices.
 
@@ -1536,15 +1546,17 @@ However, it's also important to understand that attention's locality is learned 
 
 To make this more concrete, we return to the simple binary classification example shown in @fig-nnet-ex.  We now fit a modified neural network that begins with our two numeric predictors ($X$'s), then: 
 
-1. Adds a fully connected layer with 4 hidden units ($H$'s) and ReLU activation (as before). 
-2. Batch normalizes the 4 hidden units.
-3. Computes column-wise self-attention with an embedding dimension of $m = 2$; the outgoing embeddings are denoted as $Z$'s.
-4. Produces $C = 2$ outputs, one per class, using a linear activation function.
-5. Converts the outputs into class probabilities using Softmax normalization. 
+1. Adds a fully connected layer with 4 hidden units ($H$'s) and ReLU activation (as before).
+2. Embeds each hidden unit into $m = 2$ dimensions using $\boldsymbol{e}_j = \tanh(H_j\,\boldsymbol{w}_j + \boldsymbol{b}_j)$, where $\boldsymbol{w}_j$ and $\boldsymbol{b}_j$ are parameters that are specific to hidden unit $j$.
+3. Computes column-wise self-attention on the four embeddings. The four outgoing embeddings are denoted as $\boldsymbol{z}^{(j)}$ and each has two elements: $z^{(j)}_1$ and $z^{(j)}_2$.
+4. Produces a single output from a linear combination of the 4 × 2 = 8 attended values.
+5. Converts the output into a class probability using the logistic (sigmoid) function.
 
-We'll be most concerned with the details of the third operation, where the normalized embeddings enter the attention process. The chosen number of embeddings in the attention head ($m=2$) is very small for illustrative reasons. 
+We'll be most concerned with the details of the third operation, where the embeddings enter the attention process. The chosen embedding dimension in the attention head ($m=2$) is very small for illustrative reasons. In all, the model has `r col_att_num_param` parameters.
 
-The model was trained with a learning rate of 0.05, a batch size of 64, early stopping after 5 bad epochs, and a weight decay value of 0.01. After epochs, the model converged, and the fit is shown in @fig-attention-fit. The curve is similar to the original MLP fit^[Shown as the light grey line.], but shows some additional nuance in the center of the data mainstream. Three locations in the predictor space are highlighted for future discussion. 
+There is one way that this example differs from the tabular models discussed later in this chapter. In those models, each column entering attention is the embedding of a single predictor. Here, the "columns" are the four hidden units, and each of these is already a function of both predictors.
+
+The model was trained using AdamW with a learning rate of `r col_att_learn_rate`, a batch size of `r col_att_batch_size`, and a weight decay value of `r col_att_weight_decay`. Training stopped once the validation set loss failed to improve for `r col_att_stop_iter` consecutive epochs. The best results occurred at epoch `r col_att_best_epoch`, and that fit is shown in @fig-attention-fit. The curve is similar to the original MLP fit^[Shown as the light grey line.], but shows some additional nuance in the center of the data mainstream. Three locations in the predictor space are highlighted for future discussion. 
 
 ```{r}
 #| label: fig-attention-fit
@@ -1578,11 +1590,11 @@ col_att_grid |>
   scale_color_manual(values = c("#007FFFFF", "#FF7F00FF"))
 ```
 
-To examine attention in action, let's focus on the three landmarks shown in the figure. For these specific data points, how does attention blend their initial embeddings? Recall that the attention weights for each data point are the $p\times p$ matrix $\boldsymbol{A}_i$. @tbl-attention shows the matrix's values for locations $i = 1, 2, 3$. The columns represent the incoming dimension, and the rows represent the outgoing values. To try to avoid confusion, the updated versions of the embeddings are blended into $A_j$. 
+To examine attention in action, let's focus on the three landmarks shown in the figure. For these specific data points, how does attention blend their initial embeddings? Recall that the attention weights for each data point are the $p\times p$ matrix $\boldsymbol{A}_i$. @tbl-attention shows the matrix's values for locations $i = 1, 2, 3$. Each column corresponds to an incoming embedding and is labeled by its hidden unit ($H_{j'}$). Each row corresponds to an outgoing embedding ($\boldsymbol{z}^{(j)}$); its four weights sum to one and describe how the incoming embeddings are blended to produce it.
 
 ```{r}
 #| label: tbl-attention
-#| tbl-cap: "Attention weights at the three locations in @fig-attention-fit. The columns are the features that provide context from the original hidden unit layer. The rows are the feature being updated for the landmark locations. The row values will be combined with estimated parameters to create the two attended embeddings $Z_1$ and $Z_2$."
+#| tbl-cap: "Attention weights at the three locations in @fig-attention-fit. The columns are the incoming embeddings, labeled by the hidden unit that produced them. Each row contains the weights used to blend the incoming values into one of the four attended embeddings, $\\boldsymbol{z}^{(j)}$."
 
 grm_ramp <- colorRampPalette(RColorBrewer::brewer.pal(9, "Greens")[-c(1, 9)])(
   20
@@ -1598,7 +1610,10 @@ location_df |>
   mutate(
     split_up = map(nm, ~ strsplit(.x, split = "_")[[1]]),
     embedding_number = map_chr(split_up, ~ paste0("H_", .x[3])),
-    Updated = map_chr(split_up, ~ paste0("$$A_", .x[2], "$$"))
+    Updated = map_chr(
+      split_up,
+      ~ paste0("$$\\boldsymbol{z}^{(", .x[2], ")}$$")
+    )
   ) |>
   select(location = label, weights, embedding_number, Updated) |>
   pivot_wider(
@@ -1613,6 +1628,7 @@ location_df |>
     'spacr2' = md('&emsp;&emsp;'),
     'spacr3' = md('&emsp;&emsp;')
   ) |>
+  cols_label(Updated = "Attended") |>
   fmt_markdown(columns = Updated) |>
   fmt_number(columns = c(-Updated), decimals = 2) |>
   cols_label(
@@ -1642,15 +1658,16 @@ location_df |>
 
 The results were: 
 
-- For the first location, the second updated value ($A_2$) is dominated by $H_2$. The other updated values are a nearly uniform mix of the previous embeddings. 
+- For the first location, the second attended embedding ($\boldsymbol{z}^{(2)}$) is dominated by $H_2$. The other three are nearly equal blends of $H_1$, $H_3$, and $H_4$, with a smaller contribution from $H_2$.
 
-- At location two, all of the updated values are fairly even mixtures of the original values, although $H_4$ appears to have slightly more influence than the others. 
+- At location two, all of the attended embeddings are fairly even mixtures of the incoming values, although $H_4$ has more influence than the others, especially for $\boldsymbol{z}^{(4)}$.
 
-- The third location has two patterns. $A_1$ and $A_3$ are mostly equal blends of $H_1$ and $H_2$. Also, $A_2$ and $A_4$ are equal blends across their four antecedents. 
+- The third location has two patterns. $\boldsymbol{z}^{(1)}$ and $\boldsymbol{z}^{(3)}$ are mostly equal blends of $H_1$ and $H_3$. Also, $\boldsymbol{z}^{(2)}$ and $\boldsymbol{z}^{(4)}$ are nearly equal blends across all four antecedents.
 
-The point of this table is to show how attention "recontextualizes" the global embedding values (i.e., the incoming hidden units) and adapts them on a per-sample basis. To understand this more globally, @fig-attention-weights shows this adjustment across the entire predictor space. The final class boundary and the three locations are shown for reference. The colored heatmap values are the final attention weights (after the weighted softmax operation). 
+The point of this table is to show how attention "recontextualizes" the global embedding values (i.e., the incoming hidden units) and adapts them on a per-sample basis. To understand this more globally, @fig-attention-weights shows this adjustment across the entire predictor space. The final class boundary and the three locations are shown for reference. The colored heatmap values are the final attention weights (i.e., the elements of $\boldsymbol{A}_i$ after the softmax operation).
 
-When reading this visualization, the values in the contour plots along each row will sum to 1.0 at each location. A few of the patterns show that the hidden units affect the updated versions, including the cells $(H_1, A_1)$, $(H_2, A_2)$, and $(H_4, A_4)$. Other hidden units have a broad influence on the new embeddings in large regions of the predictor space (e.g., $(H_4, A_4)$). 
+
+When reading this visualization, the values in the contour plots along each row will sum to 1.0 at each location. The largest weights occur where an embedding attends to itself: the cells $(H_1, \boldsymbol{z}^{(1)})$, $(H_2, \boldsymbol{z}^{(2)})$, and $(H_4, \boldsymbol{z}^{(4)})$ each have regions of the predictor space where the weight exceeds one half. The third attended embedding is different; $\boldsymbol{z}^{(3)}$ is a more even blend of all four incoming values across most of the predictor space.
 
 ```{r}
 #| label: fig-attention-weights
@@ -1672,7 +1689,7 @@ col_att_grid |>
   mutate(
     split_up = map(nm, ~ strsplit(.x, split = "_")[[1]]),
     embedding_number = map_chr(split_up, ~ paste0("H[", .x[3], "]")),
-    updated_number = map_chr(split_up, ~ paste0("A[", .x[2], "]"))
+    updated_number = map_chr(split_up, ~ paste0("bold(z)^(", .x[2], ")"))
   ) |>
   ggplot(aes(A, B)) +
   geom_tile(aes(fill = weights), show.legend = TRUE) +
@@ -1703,10 +1720,9 @@ col_att_grid |>
   theme_bw()
 ```
 
-Now that we've seen how the attention weights have influenced the blending of the embeddings, let's also remember that the attention process produces new embeddings that blend the $A_j$ with learnable parameters. Recall that this model used an outgoing embedding dimension of $m=2$. This number is unusually small but was chosen to simplify the results and make them easier to understand. Interestingly, there is a numerical consequence for using a two-dimensional embedding: $Z_1$ and $Z_2$ are redundant^[Across the predictor space, the second coordinate is, to numerical precision, a fixed rescaling of the first: ($z_{j,2} \approx 1.42 z_{j,1}$ for every feature $j$, with perfect correlation. The model has learned a linear dependency. This is acceptable since the final linear layer is going to combine two elements that are effectively the same data.]. For this reason, we can visualize one of the embedding values to understand how they both work. 
+Now that we've seen how the attention weights have influenced the blending of the embeddings, let's also remember that the weights are only half of the calculation. They are applied to the value vectors, which are the incoming embeddings multiplied by the learned matrix $\boldsymbol{W}_v$, to produce the attended embeddings $\boldsymbol{z}^{(j)}$. Recall that this model used an embedding dimension of $m=2$, so each $\boldsymbol{z}^{(j)}$ has two elements. This number is unusually small but was chosen to simplify the results and make them easier to understand. Interestingly, for this model fit, the two elements are redundant^[Across most of the predictor space, the second element is very nearly a fixed rescaling of the first: $z^{(j)}_2 \approx 1.42\, z^{(j)}_1$ for every $j$. The reason is that the estimated $\boldsymbol{W}_v$ is nearly rank one; its largest singular value is about `r round(col_att_sv_ratio)` times the size of the other. Every value vector then lies close to a single line, and so does any weighted average of them. This is acceptable since the final linear layer is going to combine two elements that are effectively the same data.]. For this reason, we can visualize one of the elements to understand how they both work.
 
-Let's examine how the updated hidden units $A_j$ affect $Z_1$. @fig-attended has heatmaps showing relationships across the space of the original predictors. The first updated embedding has a boundary (with zero values) that separates somewhat diagonal regions of the predictor space. $A_2$ has strong negative values in the lower right side of the predictor space, but its boundary substantially breaks that pattern when predictor $A \le -1$. The other two updated embeddings exhibit similar patterns to one another: mostly positive values in the regions where predictor $B \ge 0$, with a slight downward dip at the center of the predictor space. Also, the boundary for $A_3$ curves diagonally when predictor $A \le -1$. 
-
+Let's examine the first element of each attended embedding, $z^{(j)}_1$. @fig-attended has heatmaps showing these values across the space of the original predictors. The first attended embedding has a boundary (with zero values) that separates somewhat diagonal regions of the predictor space. $z^{(2)}_1$ has strong negative values in the lower right side of the predictor space, but its boundary substantially breaks that pattern when predictor $A \le -1$. The other two attended embeddings exhibit similar patterns to one another: mostly positive values in the regions where predictor $B \ge 0$, with a slight downward dip at the center of the predictor space. Also, the boundary for $z^{(3)}_1$ curves diagonally when predictor $A \le -1$.
 ```{r}
 #| label: fig-attended
 #| echo: false
@@ -1715,7 +1731,7 @@ Let's examine how the updated hidden units $A_j$ affect $Z_1$. @fig-attended has
 #| fig-height: 3
 #| dev: "ragg_png"
 #| warning: false
-#| fig-cap: "A visualization of how column attention affects the attended embeddings just prior to the final layer of linear combinations.  Each panel shows how the updated embeddings affect one of the attended values ($Z_1$). The black line shows the contour where the values are zero, and the grey line is the class boundary from @fig-attention-fit."
+#| fig-cap: "A visualization of how column attention affects the attended embeddings just prior to the final layer of linear combinations.  Each panel shows the first element of one of the four attended embeddings ($z^{(j)}_1$). The black line shows the contour where the values are zero, and the grey line is the class boundary from @fig-attention-fit."
 
 col_att_grid |>
   select(A, B, starts_with("z_")) |>
@@ -1727,7 +1743,7 @@ col_att_grid |>
   mutate(
     split_up = map(nm, ~ strsplit(.x, split = "_")[[1]]),
     embedding_number = map_chr(split_up, ~ paste("Embedding", .x[3])),
-    updated_number = map_chr(split_up, ~ paste0("A[", .x[2], "]"))
+    updated_number = map_chr(split_up, ~ paste0("z[1]^(", .x[2], ")"))
   ) |>
   filter(embedding_number == "Embedding 1") |>
   ggplot(aes(A, B)) +
@@ -1740,14 +1756,14 @@ col_att_grid |>
     alpha = 1 / 5
   ) +
   geom_contour(aes(z = Attended), breaks = 0, col = "black", linewidth = 1) +
-  labs(fill = expression(Z[1])) +
+  labs(fill = "Attended\nValue") +
   facet_wrap(~updated_number, nrow = 1, labeller = label_parsed) +
   scale_fill_gradient2(high = "#5D74A5FF") +
   coord_fixed() +
   theme_bw()
 ```
 
-The final linear operation combines these patterns, and the softmax transformation is used to make the values probability-like. These values then define the final class boundary
+The final linear operation combines these patterns, and the logistic function converts the result to a class probability. These values then define the final class boundary.
 
 Attention can be incredibly powerful. For column attention, we can estimate relationships between embeddings. However, what if the data requires more complex joint relationships and perhaps a few _different_ joint representations? Our attention head can't do multiple representations. In the next section, we'll continue to focus on column attention but scale it up by creating multiple attention heads. 
 
