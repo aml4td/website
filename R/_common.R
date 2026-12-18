@@ -265,3 +265,56 @@ fmt_sched <- function(x) {
   x[x == "step"] <- "step function learning rate"
   x
 }
+
+write_parameter_list <- function(res) {
+  param_info <- .get_tune_parameters(res)
+  
+  rm_lst <- c(".metric", ".estimator", "mean", "n", "std_err", ".config")
+  mtr <- 
+    collect_metrics(res) |> 
+    dplyr::select(-all_of(rm_lst)) |> 
+    dplyr::distinct()
+  
+  lst <- purrr::map2_chr(param_info$id, param_info$object, param_item, mtr)
+  cat(lst, sep = "\n")
+  cat("\n")
+  invisible(lst)
+  
+}
+
+param_item <- function(nm, obj, mtr) {
+  vals <- mtr[[nm]]
+  lab <- obj$label
+  lab <- gsub("#", "number of", tolower(lab))
+  if (inherits(obj, "quant_param")) {
+    trns <- obj$trans$name %||% ""
+    logged <- grepl("log", trns)
+    if (logged) {
+      base <- gsub("log-", "", trns)
+      vals <- log(vals, base = as.numeric(base))
+    } 
+    min_val <- min(vals)
+    max_val <- max(vals)
+    if (logged) {
+      # fmt: skip
+      res <- paste0(
+        " - ", lab, ": ", 
+        base, "<sup>", format(min_val, digitis = 2), "</sup> to ", 
+        base, "<sup>", format(max_val, digitis = 2), "</sup>"
+      )
+    } else {
+      # fmt: skip
+      res <- paste0(
+        " - ", lab, ": ", 
+        format(min_val, digitis = 2), " to ", 
+        format(max_val, digitis = 2)
+      )
+    }
+  } else {
+    vals <- sort(unique(vals))
+    vals <- fmt_sched(vals)
+    vals <- gsub(" learning rate", "", vals)
+    res <- paste0(" - ", lab, ": ", cli::format_inline("{vals}"))
+  }
+  res
+}
