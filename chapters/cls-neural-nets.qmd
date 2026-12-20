@@ -355,13 +355,25 @@ align_equations <- function(
     for (j in seq_len(n_terms)) {
       val <- coefs[i, j]
       num_str <- formatC(abs(val), format = "f", digits = digits)
-      sym_str <- if (nzchar(symbols[j])) paste0("\\,", symbols[j]) else ""
+      if (nzchar(symbols[j])) {
+        sym_str <- paste0("\\,", symbols[j])
+      } else {
+        sym_str <- ""
+      }
 
       if (j == 1) {
-        sign_str <- if (val < 0) "-" else ""
+        if (val < 0) {
+          sign_str <- "-"
+        } else {
+          sign_str <- ""
+        }
         parts[j + 1] <- paste0("& ", sign_str, " & ", num_str, sym_str)
       } else {
-        sign_str <- if (val < 0) "{}-{}" else "{}+{}"
+        if (val < 0) {
+          sign_str <- "{}-{}"
+        } else {
+          sign_str <- "{}+{}"
+        }
         parts[j + 1] <- paste0("& ", sign_str, " & ", num_str, sym_str)
       }
     }
@@ -2529,7 +2541,7 @@ A few of TabPFN's architectural settings are used in the notation below and may 
 - The maximum number of classes: $C_{max} = 160$
 - The default embedding dimension: $p_{emb} = 128$
 - The number of features per group: $g = 3$
-- The number of distribution inducing points: $n_{prot} = 128$
+- The number of distribution inducing points: $n_{ind} = 128$
 - The number of aggregation tokens: $k = 4$
 - The standardized aggregation dimension: $p_{agg} = k \times p_{emb} = 512$
 
@@ -2707,28 +2719,7 @@ where $\boldsymbol{W}_{emb}$ is $128 \times 6$ and $\boldsymbol{b}_{emb}$ has 12
 
 For classification, label information is then added to the training rows only. The reason is that the next two stages summarize the data: first within each feature and then within each row. If those summaries were made without the outcome, they could only describe the overall distribution of a feature. By including the class at this point, the network can represent how a feature's values differ between classes and can judge which features are relevant before any information is discarded [@qu2026tabiclv2]. It also helps with the representation collapse problem of the previous section, since two features with the same distribution probably have different relationships with the outcome.
 
-Each outcome class is represented by a learned 128-dimensional vector, up to the class limit $C_{max} = 160$. These vectors form a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. The table is initialized so that the first 128 class vectors are orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ is larger than 128, the remaining class vectors start as random unit vectors.]; all of the vectors are then learned during pretraining. When multiple estimators are used, the classes may be matched to different rows of the table in each one. Regardless of the ordering, each training row receives the vector that corresponds to its observed class. @tbl-class-vector-mapping shows an example for an outcome with two classes and two estimators.
-
-::: {.columns}
-
-::::: {.column width="15%"}
-:::::
-
-::::: {.column width="70%"}
-
-| Estimator | Row for "No" | Row for "Yes" | Vector added to a "Yes" training row |
-|:--|:-:|:-:|:--|
-| 1 | 1 | 2 | second row of $\boldsymbol{Y}_{emb}$ |
-| 2 | 2 | 1 | first row of $\boldsymbol{Y}_{emb}$ |
-
-: An example of how two classes can be matched to the rows of $\boldsymbol{Y}_{emb}$ in two estimators. {#tbl-class-vector-mapping}
-
-:::::
-
-::::: {.column width="15%"}
-:::::
-
-:::
+Each outcome class is represented by a learned 128-dimensional vector, up to the class limit $C_{max} = 160$. These vectors form a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. The table is initialized so that the first 128 class vectors are orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ is larger than 128, the remaining class vectors start as random unit vectors.]; all of the vectors are then learned during pretraining. When multiple estimators are used, the classes may be matched to different rows of the table in each one. Regardless of the ordering, each training row receives the vector that corresponds to its observed class. 
 
 For a training row whose observed class is $c_i$, the vector for that class is added to every cell embedding in the row:
 
@@ -2742,30 +2733,38 @@ where $\boldsymbol{y}_{c_i}$ is row $c_i$ of $\boldsymbol{Y}_{emb}$. The same cl
 
 Before proceeding, recall that each cell in our ($n \times p$) array is now a 128-dimensional vector.
 
-The feature-distribution embedder serves several purposes. First, it makes the model robust to arbitrary distributions in the current dataset. Because these foundation models are pretrained on a large number of synthetic datasets with widely varying distributions, the frozen model must represent a value by where it sits in its feature's distribution rather than by its raw magnitude. This achieves a normalization-like invariance. However, unlike the fixed centering/scaling used in preprocessing, it is achieved through a learned, nonlinear mechanism whose parameters were tuned during pretraining precisely because this improved predictions.
+The feature-distribution embedder serves several purposes. First, it adds context about each feature's distribution. A value of 1.5 means something different in a symmetric feature than in a strongly skewed or bimodal one. Preprocessing has already fixed the location and scale. This step augments each cell with a learned description of where its value falls relative to the training rows in the same feature position. Unlike the fixed centering/scaling used in preprocessing, this is achieved through a learned, nonlinear mechanism whose parameters were tuned during pretraining on a large number of synthetic datasets with widely varying distributions.
 
-Second, this process will use a version of row attention. This produces a learned co-representation for a single feature at a time. Each row's embedding is re-expressed as a learned function of the other rows in its column. The model will eventually have to compare rows from the training set to rows from the unknown set. This sets up an apples-to-apples comparison between the two that will occur during the in-context learning portion of the model.
+Second, this process will use a version of row attention (@sec-cls-row-attention). This produces a learned co-representation for one feature position at a time. Each cell's embedding is re-expressed as a learned function of itself and the training rows in its column. Unknown rows never influence the training rows or one another, so the embedding of an unknown row does not depend on which other unknown rows are processed with it. 
 
-The attention process used here is a little different from the one described in @sec-cls-attention. We previously focused on _self_-attention.  In our current situation, *cross-attention* uses one data source for the queries and another for the keys and values. 
+The model will eventually have to compare rows from the training set to rows from the unknown set. This application of attention sets up an apples-to-apples comparison between the two that will occur during the in-context learning portion of the model.
 
-The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. For example, the real process has many supervised components and a high dimensionality (128). The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't have perfect fidelity to the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process. 
+The attention process used here is a little different from the two previously described. We previously focused on _self_-attention, where the same data supply the queries, keys, and values. In our current situation, *cross-attention* uses one data source for the queries and another for the keys and values.
 
-The current TabPFN model uses three attention blocks for its feature-distribution embedding. Each cross-attention block contains two stages: 
+TabPFN uses three induced self-attention blocks for its feature-distribution embedding, a design that originated with the Set Transformer [@lee2019set]. Each block contains two cross-attention stages:
 
 - Stage 1, where inducing points attend to training rows.
-- Stage 2, where all rows attend to the inducing points.
+- Stage 2, where all rows attend to the results of Stage 1.
 
-Stage 1 has its own pretrained set of learned query inputs, denoted as $\boldsymbol{\Theta}$, that is (128 × 128). These 128 rows are inducing vectors^[That the number of inducing vectors ($n_{prot}=128$) equals the embedding dimension ($p_{emb}=128$) is coincidental.], similar to _prototype points_.  Prototypes in machine learning are vectors chosen or estimated to represent a distribution [@HastieEtAl2017, chapt. 13]. These can be data points selected from a sample or estimated. The values in $\boldsymbol{\Theta}$ are used as the query data for attention, while our embeddings serve as the keys and values (as we'll see shortly). Since there are three attention blocks, there are distinct $\boldsymbol{\Theta}$ matrices for each. 
+Stage 1 has its own pretrained set of learned query inputs, denoted as $\boldsymbol{\Theta}$, that is $128 \times 128$. These $n_{ind} = 128$ rows are the inducing vectors^[That the number of inducing vectors ($n_{ind}=128$) equals the embedding dimension ($p_{emb}=128$) is coincidental.]. They are the same for every dataset and every feature, and can be thought of as 128 questions that the network has learned to ask of any feature. The values in $\boldsymbol{\Theta}$ are used as the query data for attention, while our embeddings serve as the keys and values (as we'll see shortly). Since there are three blocks, there are distinct $\boldsymbol{\Theta}$ matrices for each.
 
-Both stages use row attention. Within a single feature (column), the rows attend to one another. This is done indirectly here by having the inducing points $\boldsymbol{\Theta}$ attend to the training rows' embeddings for that feature. Our first action is to use cross-attention with the $n_{tr}$ training points. This produces an array of size $n_{prot} \times p_{emb}$ (128 × 128) containing the attended inducing vectors. There is one vector per inducing, each a weighted average of the training rows' embeddings for that feature, with weights reflecting how strongly each training row matched that inducing. We'll label the results as $\boldsymbol{H}_{prot}$, and they can be thought of as distributional reference values. 
+Both stages use row attention. Within a single feature position (column), the rows attend to one another. This is done indirectly here by having the inducing points $\boldsymbol{\Theta}$ attend to the training rows' embeddings for that column. The reason is computational. Direct row attention would require an $n \times n$ matrix of attention weights for every column. Routing the computations through a small, fixed number of inducing points requires $n_{ind} \times n_{tr}$ and $n \times n_{ind}$ matrices instead, so the cost grows linearly with the number of rows.
 
-@fig-cross-attention shows a simplified low-dimensional example. The left panel shows the training set from @fig-nnet-ex as blue dots, along with 16 inducing points^[We chose these inducings to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.] in red and a single new sample point in black. These computations are simplified by omitting the initial embedding process, setting the attention matrices to the identity matrix (such as $\boldsymbol{W}_{q} = \boldsymbol{I}$, etc.), and omitting a few ancillary steps.
+Stage 1 is the first action: cross-attention between the inducing points and the $n_{tr}$ training points. This produces an array of size $n_{ind} \times p_{emb}$ ($128 \times 128$) for each column, containing the attended inducing vectors. There is one vector per inducing point, each built from a weighted average of the training rows' embeddings for that column, with weights reflecting how strongly each training row matched that inducing point. We'll label the results as $\boldsymbol{H}_{prot}$. Unlike $\boldsymbol{\Theta}$, they are specific to our data and are similar to _prototype points_. Prototypes in machine learning are vectors chosen or estimated to represent a distribution [@HastieEtAl2017, chapt. 13]. These can be data points selected from a sample or estimated. $\boldsymbol{H}_{prot}$ can be thought of as a fixed-size set of distributional reference values. Since it depends only on the training set, it can be computed once and reused for any unknown samples.
+
+Stage 2 begins once $\boldsymbol{H}_{prot}$ has been computed, and the roles change. The queries are now the cell embeddings that entered the block, for every row (training and unknown), and $\boldsymbol{H}_{prot}$ supplies the keys and values. Each cell's embedding is updated using a weighted combination of the reference values for its column. The output of Stage 2 is the output of the block. It has the same dimensions as the block's input: one 128-dimensional vector for each cell.
+
+Recall that the training rows' embeddings include their class vectors. The summary in $\boldsymbol{H}_{prot}$ is therefore not just a description of the feature's distribution; it describes how the feature's values are distributed within each class. When the unknown rows attend to $\boldsymbol{H}_{prot}$ in Stage 2, this is the first point at which they receive information about the outcome.
+
+The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. The real process operates on 128-dimensional embeddings that include the class information. The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't have perfect fidelity to the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process.
+
+@fig-cross-attention shows a simplified low-dimensional example. The left panel shows the training set from @fig-nnet-ex as blue dots, along with 16 inducing points^[We chose these inducing points to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.] in red and a single unknown sample point in black. Here, the two axes stand in for two of the embedding dimensions of a single feature's cells; they are not two different features. These computations are simplified by omitting the initial embedding process, setting the attention matrices to the identity matrix (such as $\boldsymbol{W}_{q} = \boldsymbol{I}$, etc.), and omitting a few ancillary steps.
 
 ```{r}
 #| label: cross-attention
 #| include: false
 
-point_types <- c("Training", "Inducing", "New")
+point_types <- c("Training", "Inducing", "Unknown")
 type_cols <- c("#088BBEFF", "#FF3F38FF", "#252525")
 
 embd_train <-
@@ -2776,7 +2775,7 @@ embd_train <-
   mutate(type = factor("Training", levels = point_types))
 embd_test <-
   tibble(A = 1, B = 0) |>
-  mutate(type = factor("New", point_types))
+  mutate(type = factor("Unknown", point_types))
 
 seq_4 <- seq(-3, 3, length.out = 4)
 prototypes <-
@@ -2794,14 +2793,15 @@ num_ind <- nrow(prototypes)
 p_mat <- prototypes |> select(1:2) |> as.matrix()
 tr_mat <- embd_train |> select(1:2) |> as.matrix()
 te_mat <- embd_test |> select(1:2) |> as.matrix()
-x_all <- rbind(tr_mat, te_mat) |> scale()
+# tr_mat is already standardized; the unknown row is not used for any statistics
+x_all <- rbind(tr_mat, te_mat)
 
 softmax <- function(x) exp(x - max(x)) / sum(exp(x - max(x)))
 scale_term <- sqrt(2) # sqrt(p_emb), with p_emb = 2
-# queries = the 6 prototype points; keys/values = the n training rows
+# queries = the num_ind inducing points; keys/values = the n training rows
 S1 <- (p_mat %*% t(tr_mat)) / scale_term # scores  (num_ind x 1000)
 attn_wts_1 <- t(apply(S1, 1, softmax)) # weights (num_ind x 1000), rows sum to 1
-Hd <- p_mat + (attn_wts_1 %*% tr_mat) # panel   (num_ind x 1000)
+Hd <- p_mat + (attn_wts_1 %*% tr_mat) # panel   (num_ind x 2)
 
 summary_mat <- Hd
 colnames(summary_mat) <- LETTERS[1:2]
@@ -2811,15 +2811,14 @@ summary_df <- as_tibble(summary_mat)
 # ------------------------------------------------------------------------------
 # step 2
 
-Hd_scaled <- scale(Hd)
-# queries = all n+1 rows; keys/values = the 6 summaries in the panel
-S2 <- (x_all %*% t(Hd)) / scale_term # scores  (1001 x 2)
-A2 <- t(apply(S2, 1, softmax)) # weights (1001 x 2), rows sum to 1
+# queries = all n+1 rows; keys/values = the num_ind summaries in the panel
+S2 <- (x_all %*% t(Hd)) / scale_term # scores  (1001 x num_ind)
+A2 <- t(apply(S2, 1, softmax)) # weights (1001 x num_ind), rows sum to 1
 O <- A2 %*% Hd # attention output (1001 x 2)
 out <- x_all + O # residual add
 
 test_wts <-
-  tibble(weight = A2[1001, ], point = 1:num_ind) |>
+  tibble(weight = A2[nrow(x_all), ], point = 1:num_ind) |>
   bind_cols(
     summary_mat |> as_tibble()
   ) |>
@@ -2836,7 +2835,7 @@ test_tmp <- bind_cols(
   embd_test |> select(A, B),
   test_val |> set_names(c("A_sum", "B_sum"))
 ) |>
-  mutate(type = factor("New", levels = point_types))
+  mutate(type = factor("Unknown", levels = point_types))
 
 # ------------------------------------------------------------------------------
 
@@ -2930,6 +2929,7 @@ p_2 <-
 #| fig-width: 10
 #| fig-height: 3.5
 #| fig-cap: A simplified illustration of cross-attention. The data are scaled versions of the values in @fig-nnet-ex.
+#| fig-alt: "Three scatter plots of two standardized predictors, A and B, with a faint cloud of positively correlated training points in each. The left panel, labeled Data, adds a regular four-by-four grid of inducing points near the center of the cloud and a single square unknown point to the right of center. The middle panel, labeled Stage 1, adds an arrow from each inducing point to its attended location; the arrows fan outward so that the grid is stretched along the main diagonal of the training data. The right panel, labeled Stage 2, shows the attended inducing points with sizes proportional to the attention weights of the unknown point, with the largest in the upper right, and an arrow moving the unknown point up and to the right."
 
 p_0 +
   p_1 +
@@ -2938,13 +2938,13 @@ p_0 +
   theme(legend.position = "bottom")
 ```
 
-The middle panel shows how cross-attention uses the training-set points to shift the 16 inducing points to $\boldsymbol{H}_{prot}$. The result is that the points emulate the correlation structure of the original data, albeit with larger variances. The inducing values occupy a space larger than the training data mainstream. 
+The middle panel shows Stage 1, where cross-attention uses the training-set points to shift the 16 inducing points to $\boldsymbol{H}_{prot}$. The result is that the points emulate the correlation structure of the original data, albeit with larger variances. The inducing values occupy a space larger than the bulk of the training data.
 
-The second stage of cross-attention uses all data (train and unknown) as queries, with $\boldsymbol{H}_{prot}$ as keys and values. The resulting attended values are also combined with their original values via a residual connection. 
+Stage 2 starts from these shifted points. It uses all data (train and unknown) as queries, with $\boldsymbol{H}_{prot}$ as keys and values. The resulting attended values are also combined with their original values via a residual connection. 
 
-The right panel shows that the single unknown sample was shifted toward the upper-right of the distribution. The variable-sized red points indicate the attended inducing vectors, and their sizes reflect the extent to which the unknown sample attended to each reference point^[Again, keep in mind that this has been an unsupervised example of how cross-attention works. The effect shown here isn't necessarily indicative of how cross-attention functions in the wild.]. While not shown, the training set maintains its shape but with a wider distribution than before. 
+The right panel shows that the single unknown sample was shifted toward the upper-right of the distribution. The variable-sized red points indicate the attended inducing vectors, and their sizes reflect the extent to which the unknown sample attended to each reference point^[Again, keep in mind that this has been an unsupervised example of how cross-attention works. The effect shown here isn't necessarily indicative of how cross-attention functions in the wild.]. Note that the largest weights go to the reference points that are far out in the sample's direction, not to the ones nearest to it. As discussed in @sec-cls-row-attention, raw dot products measure alignment, not proximity. While not shown, the training set becomes much wider and more elongated along its main axis.
 
-The literature often describes operations like these as "distributionally aware." Beyond the anthropomorphizing, this term doesn't really describe what is occurring. The inducing points are learned during pretraining and function as prototype vectors. Prototypes are learned vectors that act as "stand-ins" for a larger dataset. Since $\boldsymbol{\Theta}$ is optimized by the objective function, it also serves as a prototype that carries some supervised information. In other words, these are the best prototypes that encourage predictive accuracy. 
+The literature often describes operations like these as "distribution-aware." Beyond the anthropomorphizing, this term doesn't really describe what is occurring. The inducing vectors in $\boldsymbol{\Theta}$ are learned during pretraining and are the same for every dataset and every feature. The answers to the questions that they pose, $\boldsymbol{H}_{prot}$, are specific to the feature and act as its prototypes: "stand-ins" that give a fixed-size summary of how the training rows are distributed.
 
 ::: {.important-box}
 In this simplified version, the first stage of cross-attention coerced our inducing points' distribution to resemble the observed data. It recontextualized the inducing points to _our_ data. 
@@ -2952,19 +2952,19 @@ In this simplified version, the first stage of cross-attention coerced our induc
 The second stage does the same thing in reverse, using our observed data. It pulls our data to the more realistic prototypes. The blended values are added to the row's own vector (the residual connection). This preserves the original information and adds more context about which prototypes it resembled and how strongly.
 :::
 
-Now we will describe the actual process and all of its operations. The process starts by normalizing the inducing points and our observed features. TabPFN uses RMSnorm to do this. Later on, we'll use some of the original values for a residual connection. 
+Now we will describe the actual process and all of its operations. The process starts by normalizing the inducing points and our observed features. TabPFN uses RMSNorm to do this. The un-normalized values are kept for the residual connections.
 
-After normalization, our previously described first stage of cross-attention occurs. The inducing points and the attention parameter matrices have all been estimated during pretraining. Operationally, the attention process is split into 8 attention heads, each taking 16 features from the full collection of 128 and coupling them with their corresponding columns of the attention $\boldsymbol{W}$ matrices. From this process, we have calculated the attention weights for the inducing points. 
+After normalization, Stage 1 occurs. The inducing points and the attention parameter matrices have all been estimated during pretraining. Operationally, the attention is split across 8 heads. Each head has its own projections that map the full 128-dimensional vectors to 16 dimensions, so the $128 \times 128$ matrices $\boldsymbol{W}_q$, $\boldsymbol{W}_k$, and $\boldsymbol{W}_v$ can be viewed as eight $128 \times 16$ matrices placed side by side. Each head computes its own attention weights and attended values.
 
-However, the model takes an extra step to alter the attention weights. The concern is that the row-wise softmax operation, which coerces the attention weights to sum to 1, can lose focus when the training set is large. A multiplier for the queries is computed from two different MLP submodels, and then softmax is used. After this, the row-wise weights are coerced to sum to 1, and the attended inducing points are computed. These are denoted as $\boldsymbol{\Theta}_a$
+One extra step occurs before the attention weights are computed. With a softmax, the weights must sum to one across all $n_{tr}$ training rows. As the training set grows, the weights are spread over more rows, and the attention can lose focus. To counter this, each projected query is multiplied, element by element, by a learned factor. The factor is the product of the results of two small MLP submodels: one takes $\log(n_{tr})$ as its only input and the other takes the query itself. Larger queries produce larger dot products and, therefore, a more concentrated set of weights. The softmax is then applied as usual. The attended values from the 8 heads are concatenated and passed through a final linear projection. The results are denoted as $\boldsymbol{\Theta}_a$.
 
-The newly adjusted inducing points $\boldsymbol{\Theta}_a$ are then combined with a residual connection to their values (pre-normalization), producing $\boldsymbol{\Theta}_r$. These values are then used in an MLP that first re-normalizes them, then passes them through a hidden layer with 256 units and GELU activation (see @fig-relu-activations). The resulting features are then added back to $\boldsymbol{\Theta}_r$ to produce our new inducing points previously labeled as $\boldsymbol{H}_{prot}$. Thus concludes the first stage of cross-attention. 
+The newly adjusted inducing points $\boldsymbol{\Theta}_a$ are then combined with a residual connection to their values (pre-normalization), producing $\boldsymbol{\Theta}_r$. These values are then used in an MLP that first re-normalizes them, then passes them through a hidden layer with 256 units and GELU activation (see @fig-relu-activations). The resulting features are then added back to $\boldsymbol{\Theta}_r$ to produce our new inducing points previously labeled as $\boldsymbol{H}_{prot}$. This concludes Stage 1.
 
-The second stage is the same as the first except that: 
+Stage 2 begins at this point. Its inputs are $\boldsymbol{H}_{prot}$ and the cell embeddings that originally entered the block; the embeddings have not been changed by Stage 1. It has the same structure as Stage 1, with its own parameters, except that:
 
 - The combined training and unknown data serve as queries.
-- $\boldsymbol{H}_{prot}$ plas the roles of keys and values. 
-- There is no extra multiplier to improve the softmax due to the smaller number of rows (128) due to the role changes.
+- $\boldsymbol{H}_{prot}$ plays the roles of keys and values.
+- There is no extra multiplier to improve the softmax because it is now computed over a fixed set of 128 vectors and no longer depends on the size of the training set.
 
 This two-stage process repeats in each of the three consecutive blocks, with each block's output feeding the next.
 
@@ -3000,7 +3000,7 @@ The primary operation in this module is a sequence of three column attention blo
 The two traditional attention blocks have a straightforward set of steps: 
 
 1. Normalize the augmented data (RMSNorm, in this case)
-2. Column-based self-attention using 8 heads with 16 features each (as before)
+2. Column-based self-attention using 8 heads of dimension 16 (as before)
 3. Add a residual connection to the augmented data (pre-normalization)
 4. RMSNorm
 5. A standard MLP architecture with a layer containing 256 units and GELU activation. 
@@ -3038,7 +3038,7 @@ The details of this cross-attention process most resemble the one shown in @sec-
 9. Apply an MLP with one hidden layer of 1,024 units and GELU activation.
 10. Add a second residual connection from the values produced in step 7.
 
-Since we previously reduced the embedding dimension to a static value of 512, the 8 attention heads use a subset size of 64. 
+Since we previously reduced the embedding dimension to a static value of 512, each of the 8 attention heads has a dimension of 64.
 As before, the outputs of these 8 heads are concatenated before step 5 is applied. 
 
 After 24 iterations of cross-attention, RMSNorm is applied to the results. 
@@ -3057,7 +3057,7 @@ TabPFN uses separate linear operations with different pretrained weights to tran
 - The $n_{tr}$ training rows are the keys.
 - The values are a matrix of binary indicators generated from a one-hot encoding of the training outcome column, assuming that there are $C_{max}$ class levels. 
 
-This time, there are 6 attention heads, each using 64 separate columns. As in the ICL blocks, a query multiplier is computed before the softmax. 
+This time, there are 6 attention heads, each with a dimension of 64. As in the ICL blocks, a query multiplier is computed before the softmax. 
 
 Since the values are binary and attention produces a weighted average of them, we can view the attended values as probability estimates [@watson1964smooth;@nadaraya1964estimating;@wang2022flexible]. These are produced for each head, and an overall average of the probability estimates is used for each row. At this point, we have an array of $n_{unk} \times C_{max}$ probability estimates. However, if our data has fewer than $C_{max}$ classes, all indicators for the extra classes have zero entries in every row of the value matrix. These produce probability estimates of absolute zero and can be discarded.
 
