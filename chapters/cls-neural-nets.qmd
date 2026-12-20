@@ -2595,7 +2595,7 @@ There are two preprocessing stages to keep separate. First, the software that ca
 
 For a single estimator, the first stage is fixed^[TabPFN 3.0 stores exactly two preprocessing configurations for this stage, and a single estimator always uses the first.]. Each numeric predictor is centered by its median and scaled by its interquartile range. The scaled values are then smoothly compressed so that they remain within $\pm 3$. Qualitative predictors are converted to integer codes. This stage also appends a small number of low-rank linear summaries of the full predictor set, similar in spirit to principal components, and a column that identifies each row so that duplicated rows can be distinguished. Missing values are left as they are.
 
-When two or more estimators are used, the preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase the diversity of the ensemble. Half of the estimators instead replace every predictor by its percentile so that it has an approximately uniform distribution, and no low-rank summaries are added. Other sources of variation, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
+When two or more estimators are used, the preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase the diversity of the ensemble. Half of the estimators instead replace every predictor by its percentile so that it has an approximately uniform distribution, and no low-rank summaries are added. Other configuration options, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
 
 After this estimator-level preprocessing, the internal preprocessing begins. Each entry of the predictor table is conceptualized as a _cell_. Every value is transformed into a two-element representation containing the predictor value and a numeric code indicating its completeness. Possible codes are:
 
@@ -2604,7 +2604,7 @@ After this estimator-level preprocessing, the internal preprocessing begins. Eac
 - +2 for positive infinity
 - +4 for negative infinity
 
-In other words, we begin with $n$ rows and $p$ columns, and each cell has a value channel and a completeness channel (i.e., a two-dimensional vector).
+In other words, each cell of the prepared data has a value channel and a completeness channel (i.e., a two-dimensional vector).
 
 Next, every non-finite value is mean-imputed using the column means of the complete (finite) values from the training set. Only the predictor values are altered; the completeness codes are never imputed or rescaled.
 
@@ -2612,19 +2612,88 @@ Finally, a centering-and-scaling step is applied to every column using statistic
 
 #### Feature Groupings {#sec-cls-pfn-feature-grouping}
 
-TabPFN reorganizes the cells into groups whose values are reused across neighboring columns. Our data stays ($n \times p$), but each cell, previously two numbers (value + completeness indicator), now packs together $g = 3$ of the original cells for a total of six numbers. Here, $g$ is the number of features per group and defaults to 3; there are $p$ groups, one anchored at each column.
+At this point, the data columns are no longer the original predictors. Preprocessing has transformed them, appended a few derived columns, and placed everything in a random order. To avoid confusion, we'll use _feature_ to mean one of the columns that the network receives and reserve _predictor_ for the original data. There are slightly more features than the $p$ predictors but, as before, we'll write the dimensions using $p$ for simplicity.
 
-To define each group, a circular shift gathers neighboring columns: for a given column position. It collects the values a fixed number of positions to the right, wrapping around the last column(s) back to the first. The offsets are $2^i$ for $i = 0, 1, 2$, i.e., positions 1, 2, and 4. Illustrating the shift on predictors `A`, `B`, `C`, `D`, `E`:
+The next step in the network, described in @sec-cls-pfn-distribution, works on one feature at a time: each cell is re-expressed according to where its value falls among the other rows of the same feature. This creates a problem. The network has no parameters that belong to a specific feature, so the only thing that it knows about a feature is the distribution of its values. If we examine one predictor at a time and two features have the same distribution, a value of 0.9 in one is represented in exactly the same way as a value of 0.9 in the other. The network can see that a row has a large value and a small value, but it has lost track of which feature each one came from. If only one of those features is related to the outcome, that distinction is important. 
 
-- shift 1 position: `B`, `C`, `D`, `E`, `A`
-- shift 2 positions: `C`, `D`, `E`, `A`, `B`
-- shift 4 positions: `E`, `A`, `B`, `C`, `D`
+@tbl-collapse-before shows a small example with four features that have each been converted to percentiles, so that all four have the same uniform distribution. The first two rows are identical except that the values of $F_1$ and $F_2$ are exchanged. Taking one feature at a time, the cell for $F_1$ in the first row and the cell for $F_2$ in the second row are indistinguishable: both hold 0.9, and both sit at the same place in the same distribution.
 
-These three shifted copies are stacked to form the groups. Take predictor `C` in column 3: its group becomes (`D`, `E`, `B`). _Positionally_, column 3 is still `C`'s cell, and it now carries `C`'s neighbors. However, _literally_, it does not contain `C`'s values^[However, for some values of $p$, the shifting might put a predictor back into its original position.]. `C`'s own value is reused in the groups of three other columns (1, 2, and 4).
+::: {.columns}
 
-With many columns, the grouped neighbors are genuinely nearby columns. This can be very effective when the columns have a natural sequential or spatial ordering. For example, recall that the barley predictors in @sec-barley represented 550 consecutive wavelengths in a spectrum. For this type of data, this additional column-neighborhood data can be very effective. 
+::::: {.column width="25%"}
+:::::
 
-Either way, the point is the same: each cell is pre-loaded with a small amount of local cross-feature context, so when attention and later operations run, every element already carries some information about its potential neighbors.
+::::: {.column width="50%"}
+
+| Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
+|:--|:-:|:-:|:-:|:-:|
+| 1 | 0.9 | 0.1 | 0.5 | 0.3 |
+| 2 | 0.1 | 0.9 | 0.5 | 0.3 |
+| 3 | 0.4 | 0.7 | 0.2 | 0.8 |
+| 4 | 0.6 | 0.3 | 0.9 | 0.1 |
+| 5 | 0.2 | 0.8 | 0.7 | 0.6 |
+| 6 | 0.7 | 0.4 | 0.1 | 0.5 |
+
+: Six rows of four features that share the same distribution. {#tbl-collapse-before}
+
+:::::
+
+::::: {.column width="25%"}
+:::::
+
+:::
+
+@qu2026tabiclv2 call this _representation collapse_: features that should be distinct collapse into a single representation. It is not an unusual situation. The percentile transformation of @sec-cls-pfn-preprocessing produces it for every numeric predictor, and binary features with similar frequencies are another example.
+
+TabPFN's remedy, adopted from TabICL, is to place the values of $g = 3$ features in each cell instead of one. Each feature is grouped with the features that are one and three positions after it, returning to the first feature when the end is reached. There is still one group per feature, so the dimensions of the data do not change, but each cell now holds three values and their three completeness codes for a total of six numbers.
+
+The assignment follows a fixed rule and involves no randomness. With the features numbered from 1 to $p$, the group for feature $j$ is
+
+$$
+G_j = \left(F_j,\; F_{1 + (j \bmod p)},\; F_{1 + ((j + 2) \bmod p)}\right)
+$$
+
+where the modulo operation produces the return to the first feature. For the four features in @tbl-collapse-before, the groups are
+
+$$
+\begin{aligned}
+G_1 &= (F_1, F_2, F_4) & \qquad G_2 &= (F_2, F_3, F_1) \\
+G_3 &= (F_3, F_4, F_2) & \qquad G_4 &= (F_4, F_1, F_3)
+\end{aligned}
+$$
+
+@tbl-collapse-after shows the same rows after grouping. The two cells that were indistinguishable in the first two rows now hold (0.9, 0.1, 0.3) and (0.9, 0.5, 0.1). Because $F_1$ and $F_2$ keep different company, the network can tell them apart even though their own values have the same distribution.
+
+::: {.columns}
+
+::::: {.column width="15%"}
+:::::
+
+::::: {.column width="70%"}
+
+| Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
+|:--|:-:|:-:|:-:|:-:|
+| 1 | (0.9, 0.1, 0.3) | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) |
+| 2 | (0.1, 0.9, 0.3) | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) |
+| 3 | (0.4, 0.7, 0.8) | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) |
+| 4 | (0.6, 0.3, 0.1) | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) |
+| 5 | (0.2, 0.8, 0.6) | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) |
+| 6 | (0.7, 0.4, 0.5) | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) |
+
+: The rows from @tbl-collapse-before after each feature is grouped with the features one and three positions after it. {#tbl-collapse-after}
+
+:::::
+
+::::: {.column width="15%"}
+:::::
+
+:::
+
+Every feature appears in three groups. The spacing of one and three positions is chosen so that, when there are seven or more features, no two of them are grouped together more than once. Each feature then has six different companions.
+
+Since preprocessing already placed the features in a random order, the companions of a feature are arbitrary. They are not the neighboring predictors in the original data, and the grouping does not exploit any natural ordering of the predictors. It also means that a different ordering produces different groups, which is one reason that these models are sensitive to the order of the predictors (see @sec-cls-pfn-ensembles).
+
+Grouping is not the only protection against collapse. The class information that is added in the next section and the position information used in @sec-cls-pfn-aggregation also help to keep features distinct. Perhaps for this reason, the benefit of grouping is modest; @qu2026tabiclv2 report that it yields smaller gains than their other changes and that groups larger than three did not help.
 
 #### Initial Cell and Target Embeddings {#sec-cls-pfn-initial-embedding}
 
@@ -2644,7 +2713,7 @@ For the training data, the appropriate row of $\boldsymbol{Y}_{emb}$ is added to
 
 #### Feature-Distribution Embedding {#sec-cls-pfn-distribution}
 
-Before proceeding, recall that each cell in our ($n \times p$) array is now a 128-dimensional vector/ From this point on, we'll refer to a single column as a feature.
+Before proceeding, recall that each cell in our ($n \times p$) array is now a 128-dimensional vector.
 
 The feature-distribution embedder serves several purposes. First, it makes the model robust to arbitrary distributions in the current dataset. Because these foundation models are pretrained on a large number of synthetic datasets with widely varying distributions, the frozen model must represent a value by where it sits in its feature's distribution rather than by its raw magnitude. This achieves a normalization-like invariance. However, unlike the fixed centering/scaling used in preprocessing, it is achieved through a learned, nonlinear mechanism whose parameters were tuned during pretraining precisely because this improved predictions.
 
