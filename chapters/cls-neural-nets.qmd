@@ -2134,7 +2134,7 @@ These choices are not interchangeable implementation details; each defines a dif
 
 As an example, the SAINT (Self-Attention and Inter-sample Attention Transformer) model from @somepalli2021saint uses both column and row attention in its architecture. 
 
-Apart from the `[cls]` token (described below), SAINT takes a different approach to the initial embedding than AutoInt. SAINT produces the same number of embeddings for both categorical and numeric predictors. For categorical columns, there is a linear embedding that connects each level of each categorical predictor to $p_{emb}$ dimensions. Numeric predictors also generate $p_{emb}$ dimensions, but these are produced by a single MLP layer. 
+Apart from the `[CLS]` token (described below), SAINT takes a different approach to the initial embedding than AutoInt. SAINT produces the same number of embeddings for both categorical and numeric predictors. For categorical columns, there is a linear embedding that connects each level of each categorical predictor to $p_{emb}$ dimensions. Numeric predictors also generate $p_{emb}$ dimensions, but these are produced by a single MLP layer. 
 
 Next, the model applied the _SAINT block_, which encompasses alternating attention applications. It begins with a column attention block with the following steps: 
 
@@ -2147,21 +2147,31 @@ Next, the model applied the _SAINT block_, which encompasses alternating attenti
 
 where layer normalization is a variant of batch normalization described in @ba2016layer. 
 
-After this block, an analogous row attention block takes the embeddings and applies the same process, but swaps row attention for column attention in the first step. To form the row representations, each sample's embeddings are concatenated into a single vector, and these vectors attend to one another across the batch.
+After this block, an analogous row attention block takes the embeddings and applies the same process, but swaps row attention for column attention in the first step. To form the row representations, each sample's embeddings (including the `[CLS]` token) are concatenated into a single vector, and these vectors attend to one another across the batch. The result is then split back into the individual embeddings.
 
 The two blocks work along different axes. The column block updates each row using relationships among that row's feature embeddings. The row block then updates the representations using relationships among the rows in the current context. Repeating the pair lets information alternate between within-row feature structure and between-row sample structure.
 
 The SAINT block can be repeated in sequence as many times as necessary. Optionally, additional hidden layers can be added to improve performance before passing the values to the final linear output layer (and softmax). 
 
-Returning to the initial embeddings, SAINT prepends or includes a learnable summary token, called a `[cls]` token^[In BERT-style language models [@devlin2019bert], `[cls]` is a special vocabulary token placed at the beginning of the text sequence `"[cls] bayesian analysis requires a prior [sep]"` and is used inside of its transformer layers. "cls" is not named after classification or outcome classes.]. It is usually a learned placeholder vector inserted into a sequence, giving the model a designated place to collect information for downstream prediction. 
+Returning to the initial embeddings, SAINT prepends a learnable summary token, called a `[CLS]` token^[The name comes from BERT-style language models [@devlin2019bert], where a special "classification" token is placed at the start of each text sequence (e.g., `"[CLS] bayesian analysis requires a prior [SEP]"`) and its final embedding is used to summarize the sequence. Here, the name is a holdover; it does not refer to the outcome classes, and the same token would be used in a regression model.], to each row's embeddings. It acts as one extra placeholder "predictor": a set of $p_{emb}$ learned values, the same size as each predictor's embedding, so that each row is represented by $p + 1$ embeddings instead of $p$. This gives the model a designated place to collect information for downstream prediction. Initially, it is the same for every row; it only becomes specific to a row as the attention blocks update it.
 
-- For column attention, the tokens within the same row attend to one another. The `[cls]` token can gather information from features in that row.
+Using the notation from @sec-cls-col-attention, where $m$ is the length of each embedding (so that $m = p_{emb}$ here), the initial representation of sample $i$ is the $(p + 1) \times m$ matrix
 
-- For row attention, the model also exchanges information across samples in the current context or batch. Depending on the implementation, row attention may operate on representations derived from the row's data, or on reshaped/concatenated data representations. The essential consequence is the same: the representation used for prediction can be affected by other rows supplied in the same prediction context. The `[cls]` token collects some of this information.
+$$
+\boldsymbol{E}_i^{(0)}
+=
+\begin{bmatrix}
+\boldsymbol{c} & \boldsymbol{e}_{i1} & \boldsymbol{e}_{i2} & \cdots & \boldsymbol{e}_{ip}
+\end{bmatrix}'
+$$
 
-When the model finishes its attention blocks, the output head uses the final embedding at the `[cls]` position to make the prediction.
+where $\boldsymbol{e}_{ij}$ is the ($m \times 1$) embedding of predictor $j$ for sample $i$ and $\boldsymbol{c}$ represents the `[CLS]` token. These vectors are the columns inside the brackets, so the transpose makes each one a row of $\boldsymbol{E}_i^{(0)}$. The token has no $i$ subscript since it is initially the same for every row. 
 
-At prediction time, row attention affects all samples being predicted simultaneously. 
+- For column attention, the tokens within the same row attend to one another. The `[CLS]` token can gather information from features in that row.
+
+- For row attention, the `[CLS]` embedding is one segment of the concatenated row vector, so it is updated along with the rest of the row when the rows in the current context or batch attend to one another. In this way, it also absorbs information from other samples.
+
+When the model finishes its attention blocks, only the final embedding at the `[CLS]` position is passed to the hidden layers (if any) and the output head to make the prediction. Consequently, at prediction time, this embedding (and the prediction) depends on the other rows that are predicted in the same batch.
 
 ```{r}
 #| label: saint-example
@@ -2202,18 +2212,18 @@ Let's look at the details of a SAINT model with an initial embedding size of 10 
 1. **Embedding layer** starts with:
    - Categorical predictor: 39 county levels mapped to 10 embedding vectors using 390 parameters
    - Numeric predictors: each is embedded via an MLP block with layer sizes [1, 100, 10], using 18,150 parameters. 
-   - The [cls] token also uses 10 parameters. 
+   - The `[CLS]` token also uses 10 parameters.
 2. **Transformer**: 2 identical blocks with 8 attention heads (column and row). The output dimension is 10 for each.  
    - Each Block: input dimension 10 to output dimension 10
      - Layer normalization (10 embeddings) using 20 parameters
      - Column Attention using 5,130 parameters
      - Layer normalization (10 embeddings) using 20 parameters
      - MLP with 10 dimensions (1,290 params)
-     - Layer normalization using 170 embeddings (10 dimensions for each of 16 predictors plus the [cls] token) using 340 parameters
+     - Layer normalization using 170 embeddings (10 dimensions for each of 16 predictors plus the `[CLS]` token) using 340 parameters
      - Row Attention using 348,330 parameters
      - Layer normalization (170 embeddings) using 340 parameters
      - MLP with 170 dimensions projecting to 10 dimensions (348,330 params)
-3. **Hidden Layer** ingests 10 and outputs 20 embeddings
+3. **Hidden Layer** ingests 10 (the final `[CLS]` embedding) and outputs 20 embeddings
    - Linear operation followed by ReLU activation, with 220 parameters. 
 4. **Output head** output shape is $C = 2$
    - Linear operation from 20 to 2: 42 parameters (includes 2 bias terms)
@@ -2333,9 +2343,11 @@ write_parameter_list(forested_saint_res)
 
 As before, the models were trained for up to 100 epochs of stochastic gradient descent, with early stopping after 10 consecutive poor results.
 
-The tuning results are in @fig-saint-cls-tune where, similar to the AutoInt results, most potential patterns are drowned out by the noise. There were several candidates whose training ended quickly on average, with very poor Brier scores^[Using AdamW as the optimizer did not improve this. These used step or time decay learning rate schedulers.].  
+The tuning results are in @fig-saint-cls-tune. There are few discernible patterns in the figure. We can see that two candidates with fewer embedding dimensions had relatively poor Brier scores. The space-filling design has confounded two effects here; these candidates were also affected by the learning rate. Time decay had mediocre in 5 of 6 candidates, and the sixth ran to the epoch limit with a poor Brier score. The cyclic learning rate schedule did well overall and produced the best result. Step schedules and a constant rate in between.
 
-There is no real trend in the number of attention heads and blocks. Fewer embedding dimensions are preferred (but not too few), and low dropout rates appear favorable. Also, batch sizes with 25 or fewer samples did not perform well.
+That said, larger values of $p_{emb}$ in the tuning range also degraded performance, and the best observed value lies in between. 
+
+There is no strong trend between performance and the number of attention heads or blocks. Most of the other factors (both dropout rates, hidden units, and momentum) show no trend.
 
 Across the candidates, the best conditions were `r saint_best$num_embedding` dimensions for its initial embedding. For attention, `r saint_best$attention_type` attention was optimal with `r saint_best$num_attn_blocks` blocks, each with `r saint_best$num_attn_heads` heads, and had an associated dropout rate of `r round(saint_best$dropout_attn, 2)`. The optimization favored a learning rate of 10<sup>`r round(log10(saint_best$learn_rate), 2)`</sup> with a `r fmt_sched(saint_best$rate_schedule)`, a batch size of `r saint_best$batch_size` samples and momentum of `r round(saint_best$momentum, 2)`. This resulted in a Brier score of  `r saint_best_brier` which, for the moment, has a slight edge over the other models for these data.
 
