@@ -2544,7 +2544,7 @@ Keeping to the same convention used previously, here is a summary of TabPFN's ne
    - Each cell is replaced by a circular-shifted group of $g = 3$ sibling columns, concatenated with their 3 indicators, giving 6 values per cell.
 3. **Cell embedding layer** maps each cell's 6 values to a 128-dimensional vector:
    - Linear operation from 6 to 128: 896 parameters
-   - Target-aware term: each training row's class label is added to all of its column tokens via a learned 160 × 128 embedding table, using 20,480 parameters
+   - Target-aware term: each training row's class vector, from a learned 160 × 128 table, is added to all of its cell embeddings, using 20,480 parameters
 4. **Feature-distribution embedder**: 3 induced self-attention blocks with the same structure but separate parameters, each with 2 cross-attention stages. The output dimension is 128 per cell.
    - Each block, using 289,872 parameters:
      - 128 learned inducing points (128 dimensions each) using 16,384 parameters
@@ -2697,19 +2697,46 @@ Grouping is not the only protection against collapse. The class information that
 
 #### Initial Cell and Target Embeddings {#sec-cls-pfn-initial-embedding}
 
-After grouping, a linear operation created an embedding via
+After grouping, each cell contains six numbers: the three grouped feature values and the three corresponding completeness codes. If we denote these six numbers for row $i$ and position $j$ as $\boldsymbol{x}_{ij}$, a learned linear projection maps them to a 128-dimensional cell embedding:
 
 $$
-\boldsymbol{H}_{ij} = \boldsymbol{W}_{emb}\, \boldsymbol{x}_{ij} + \boldsymbol{b}_{emb}.
+\boldsymbol{H}_{ij} = \boldsymbol{W}_{emb}\, \boldsymbol{x}_{ij} + \boldsymbol{b}_{emb}
 $$
 
-where $\boldsymbol{W}_{emb}$ is (128 × 6) and there are 128 bias terms. The 6 columns in the weight matrix correspond to the values and indicators for the $g = 3$ groups. Note that this process is a linear projection from 6 columns to $p_{emb} = 128$. Both the predictor's _values_ and completeness _indicators_ are blended in this projection; there is no separate indicator channel from this point on.
+where $\boldsymbol{W}_{emb}$ is $128 \times 6$ and $\boldsymbol{b}_{emb}$ has 128 entries. The projection mixes the grouped values and completeness codes immediately; after this point, missingness is no longer carried as a separate channel.
 
-The influence of the target classes is added to the cell embedding, but only for the training data. 
+For classification, label information is then added to the training rows only. The reason is that the next two stages summarize the data: first within each feature and then within each row. If those summaries were made without the outcome, they could only describe the overall distribution of a feature. By including the class at this point, the network can represent how a feature's values differ between classes and can judge which features are relevant before any information is discarded [@qu2026tabiclv2]. It also helps with the representation collapse problem of the previous section, since two features with the same distribution probably have different relationships with the outcome.
 
-Also, each outcome class is represented by a pre-learned 128-dimensional vector. These vectors are initialized to be orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ exceeds 128, only the first 128 can be mutually orthogonal; the rest start as random unit vectors.], which keeps the classes maximally distinguishable at the start of training; they are then learned during pretraining. TabPFN has a hard limit on the number of classes, $C_{max}$, and creates a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. 
+Each outcome class is represented by a learned 128-dimensional vector, up to the class limit $C_{max} = 160$. These vectors form a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. The table is initialized so that the first 128 class vectors are orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ is larger than 128, the remaining class vectors start as random unit vectors.]; all of the vectors are then learned during pretraining. When multiple estimators are used, the classes may be matched to different rows of the table in each one. Regardless of the ordering, each training row receives the vector that corresponds to its observed class. @tbl-class-vector-mapping shows an example for an outcome with two classes and two estimators.
 
-For the training data, the appropriate row of $\boldsymbol{Y}_{emb}$ is added to each cell embedding in that row (the same vector across all $p$ columns), nudging them toward the class associated with that row. The unknown data are kept as-is since their outcome values are unknown.
+::: {.columns}
+
+::::: {.column width="15%"}
+:::::
+
+::::: {.column width="70%"}
+
+| Estimator | Row for "No" | Row for "Yes" | Vector added to a "Yes" training row |
+|:--|:-:|:-:|:--|
+| 1 | 1 | 2 | second row of $\boldsymbol{Y}_{emb}$ |
+| 2 | 2 | 1 | first row of $\boldsymbol{Y}_{emb}$ |
+
+: An example of how two classes can be matched to the rows of $\boldsymbol{Y}_{emb}$ in two estimators. {#tbl-class-vector-mapping}
+
+:::::
+
+::::: {.column width="15%"}
+:::::
+
+:::
+
+For a training row whose observed class is $c_i$, the vector for that class is added to every cell embedding in the row:
+
+$$
+\boldsymbol{H}_{ij} = \boldsymbol{W}_{emb}\, \boldsymbol{x}_{ij} + \boldsymbol{b}_{emb} + \boldsymbol{y}_{c_i}
+$$
+
+where $\boldsymbol{y}_{c_i}$ is row $c_i$ of $\boldsymbol{Y}_{emb}$. The same class vector is used across all feature positions. Unknown rows do not receive a label vector, since their outcomes are the quantities to be predicted. They obtain class information indirectly: in the next section, each feature is summarized using the training rows only, and all rows are then re-expressed relative to that summary. A second, separate label embedding is added later at the row-summary stage (see @sec-cls-pfn-icl).
 
 #### Feature-Distribution Embedding {#sec-cls-pfn-distribution}
 
