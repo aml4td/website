@@ -2585,33 +2585,30 @@ Keeping to the same convention used previously, here is a summary of TabPFN's ne
 
 In total, there are 53,153,136 pretrained parameters. This count is the same regardless of the number of predictors, the number of categorical levels, or the number of classes (as long as $C \le C_{max}$). The vast majority of the parameters (`r round(51357696 / 53153136 * 100, 1)`%) are in the 24 ICL blocks.
 
+One aspect of these models worth mentioning before digging into the details: the final prediction can be based on multiple estimators. This will be discussed more in @sec-cls-pfn-ensembles, but the idea is similar to ensembling models and is implemented differently from traditional ensemble methods. The current default in TabPFN and TabICL is to average the results of 8 estimators to make the final predictions. 
+
 The following subsections go into more detail for each step of the model.
 
-#### Initial Internal Preprocessing {#sec-cls-pfn-preprocessing}
+#### Preprocessing {#sec-cls-pfn-preprocessing}
 
-There are a variety of ways that TabPFN preprocesses data. The specific depends on how many estimators are used (see @sec-cls-pfn-ensembles). 
+There are two preprocessing stages to keep separate. First, the software that calls the network creates a prepared version of the predictor set before the values enter the neural network. Second, the neural network itself applies a fixed internal preprocessing step. The first stage can vary across estimators, while the second stage is part of the architecture described below. Both stages use statistics from the training set only.
 
-For a single model estimator, the preprocessing _can_ include: 
+For a single estimator, the first stage is fixed^[TabPFN 3.0 stores exactly two preprocessing configurations for this stage, and a single estimator always uses the first.]. Each numeric predictor is centered by its median and scaled by its interquartile range. The scaled values are then smoothly compressed so that they remain within $\pm 3$. Qualitative predictors are converted to integer codes. This stage also appends a small number of low-rank linear summaries of the full predictor set, similar in spirit to principal components, and a column that identifies each row so that duplicated rows can be distinguished. Missing values are left as they are.
 
-- For numeric predictors, center by the median and scale by the interquartile range. Also, it truncates values beyond $\pm 3$ to $\pm 3$. 
-- It computes a PCA-like linear embedding across the predictors and retains a small number of the resulting components, which is a function of the number of predictors and training set samples. 
+When two or more estimators are used, the preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase the diversity of the ensemble. Half of the estimators instead replace every predictor by its percentile so that it has an approximately uniform distribution, and no low-rank summaries are added. Other sources of variation, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
 
-When two or more estimators are used, the preprocessing is deterministic but vary. This is designed to induce variation in the data to maximize the ensemble's effect. 
-
-For example, instead of using a robust centering/scaling approach, the numeric predictors can be coerced to a uniform distribution (not unlike the ordered quantile normalization from @sec-skewness).
-
-Subsequently, each entry of the predictor table is conceptualized as a _cell_. Every value is transformed into a two-element vector containing the predictor value and an integer indicating its completeness. Possible indicator values are: 
+After this estimator-level preprocessing, the internal preprocessing begins. Each entry of the predictor table is conceptualized as a _cell_. Every value is transformed into a two-element representation containing the predictor value and a numeric code indicating its completeness. Possible codes are:
 
 - 0 for finite and observed values
 - -2 when data are missing
 - +2 for positive infinity
 - +4 for negative infinity
 
-In other words, we begin with $n$ rows and $p$ columns, and each cell is represented as a two-dimensional vector.
+In other words, we begin with $n$ rows and $p$ columns, and each cell has a value channel and a completeness channel (i.e., a two-dimensional vector).
 
-Next, every non-finite value (i.e., missing and $\pm$infinite) is mean-imputed using the column means of the complete (finite) values from the training set. Only the predictor values are altered; the completeness integers are never imputed or rescaled.
+Next, every non-finite value is mean-imputed using the column means of the complete (finite) values from the training set. Only the predictor values are altered; the completeness codes are never imputed or rescaled.
 
-Finally, a centering-and-scaling step is applied using statistics from the imputed training set. Because the imputation mean equals the complete-case column mean, it is subtracted back out during centering, so every value that was originally missing or infinite ends up encoded as (approximately) zero.
+Finally, a centering-and-scaling step is applied to every column using statistics from the imputed training set, and extreme results are truncated at $\pm 100$. This replaces the location and scale from the first stage; what remains of that stage is the change in the shape of each distribution. Because the imputation mean equals the complete-case column mean, it is subtracted back out during centering, so the value channel for every entry that was originally missing ends up encoded as zero. The completeness channel still records whether that zero came from an observed value or a missing value.
 
 #### Feature Groupings {#sec-cls-pfn-feature-grouping}
 
