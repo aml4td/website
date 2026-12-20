@@ -2520,76 +2520,72 @@ Training proceeded over 2 million iterations, each with a batch size of 64 data 
 
 We'll discuss how these models can handle non-informative or very weakly informative predictors in @sec-cls-pfn-features.  
 
-### Model Structure and Training {#sec-cls-pfn-model}
+### Model Structure {#sec-cls-pfn-model}
 
-What is the architecture of the pretrained model? This depends on the implementation. In this section, the details are driven by version 3 of TabPFN. While we probably have the least information about how this model was trained, most of the details below are based on inspecting the source code^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, there is very little written on why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. 
+What is the architecture of the pretrained model? This depends on the implementation. In this section, the details are driven by version 3.0 of TabPFN, specifically its default classification model. The inference code and pretrained weights can be inspected, and most of the details below come from doing so^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. Much less has been published about how the model was trained. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, there is very little written on why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3.0, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. For a broader perspective on these models, see @bilovs2026mechanistic.
 
-For a broader perspective on these models, see  @bilovs2026mechanistic. 
+A few of TabPFN's architectural settings are used in the notation below and may change in future versions:
 
-TabPFN has a few constants for parameters that could potentially change in the future. These are parameterized as: 
-
-- The maximum number of classes: $C_{max} = 10$
+- The maximum number of classes: $C_{max} = 160$
 - The default embedding dimension: $p_{emb} = 128$
-- The standardized aggregation dimension: $p_{agg} = 512$
+- The number of features per group: $g = 3$
+- The number of distribution inducing points: $n_{prot} = 128$
 - The number of aggregation tokens: $k = 4$
-- The number of distribution inducing points: $p_{proto} = 128$
+- The standardized aggregation dimension: $p_{agg} = k \times p_{emb} = 512$
 
-These numbers will be used in the details below, but may change in future versions. 
-
-What is the structure of TabPFN's network? Keeping to the same convention used previously, here is a summary of the forestation data, the details of which are discussed in the subsequent sections: 
+Keeping to the same convention used previously, here is a summary of TabPFN's network as applied to the forestation data^[For simplicity, the dimensions use the 16 original predictors. TabPFN's initial preprocessing can append a few derived columns, so the network may see slightly more columns than this. The parameter counts are unaffected.]. Each step is discussed in the subsequent sections, and "unknown rows" refers to the data being predicted.
 
 1. **Preprocessing** (no parameters):
    - General preprocessing
+   - A completeness indicator is computed for each cell.
    - Each of the 16 columns is mean-imputed and standardized
-   - A completeness indicator column is computed alongside each feature. 
-   - Output: two (16 × 2)-wide tables (values and indicators) per data point.
+   - Output: a value and an indicator for each of the 16 columns, per data point.
 2. **Feature grouping** (no parameters)
    - Each cell is replaced by a circular-shifted group of $g = 3$ sibling columns, concatenated with their 3 indicators, giving 6 values per cell.
 3. **Cell embedding layer** maps each cell's 6 values to a 128-dimensional vector:
    - Linear operation from 6 to 128: 896 parameters
-   - Target-aware term: each training row's class label is added to all of its column tokens via a 10 × 128 orthogonal embedding table, using 1,280 parameters
-4. **Feature-distribution embedder**: 3 identical self-attention blocks (each time 2 stages). The output dimension is 128 per column.
+   - Target-aware term: each training row's class label is added to all of its column tokens via a learned 160 × 128 embedding table, using 20,480 parameters
+4. **Feature-distribution embedder**: 3 induced self-attention blocks with the same structure but separate parameters, each with 2 cross-attention stages. The output dimension is 128 per cell.
    - Each block, using 289,872 parameters:
      - 128 learned inducing points (128 dimensions each) using 16,384 parameters
      - Cross-attention Stage 1
-       - QKV projections: 65,536 parameters
-       - Query multiplier via MLP: 10,576 parameters
+       - Attention projections (query, key, value, and output): 65,536 parameters
+       - Query-scaling MLPs: 10,576 parameters
        - GELU MLP with layer sizes [128, 256, 128] using 65,536 parameters
-       - 3-layer normalizations (128 dimensions) using 384 parameters
-     - Cross-attention Stage 2 
+       - 3 normalization layers (128 dimensions each) using 384 parameters
+     - Cross-attention Stage 2: the same as Stage 1 but without query scaling, using 131,456 parameters
    - Feature-distribution embedder parameters: 869,616
 5. **Column aggregator** (cross-feature interaction): 4 learned aggregation tokens are prepended to each row's 16 column tokens, giving a sequence of 20 tokens; 3 transformer blocks with 8 heads. The output shape is (4 × 128) per row.
    - 4 aggregation tokens (128 dimensions each) using 512 parameters
    - Rotary positional embedding frequencies (fixed, non-learnable): 8 values
    - Output layer normalization (128 dimensions) using 128 parameters
    - Each block, using 131,328 parameters:
-     - Self-attention QKV projections:  65,536 parameters
+     - Attention projections (query, key, value, and output): 65,536 parameters
      - GELU MLP with layer sizes [128, 256, 128] using 65,536 parameters
-     - 2-layer normalizations (128 dimensions) using 256 parameters
-   - Column aggregator parameters:  394,632
-   - Flatten to the ICL dimension (no parameters): the 4 pooling vectors are concatenated into a per-row embedding of dimension 4 × 128 = 512.
-7. **In-context (ICL) target encoder**: each training row's class label is added to its pooled token via a 10 × 512 orthogonal embedding table, using 5,120 parameters.
-8. **ICL transformer**: 24 identical blocks with 8 attention heads (head dimension 64), where unknown rows attend to training rows only. The output dimension is 512 for each row.
+     - 2 normalization layers (128 dimensions each) using 256 parameters
+   - Column aggregator parameters: 394,624
+6. **Flatten to the ICL dimension** (no parameters): the 4 aggregation vectors are concatenated into a per-row embedding of dimension 4 × 128 = 512.
+7. **In-context (ICL) target encoder**: each training row's class label is added to its 512-dimensional embedding via a learned 160 × 512 embedding table, using 81,920 parameters.
+8. **ICL transformer**: 24 blocks with the same structure but separate parameters and 8 attention heads (head dimension 64), where all rows attend to the training rows only. The output dimension is 512 for each row.
    - Each block, using 2,139,904 parameters:
-     - Cross-attention QKV projections: 1,048,576 parameters
-     - Query-scaling MLP using 41,728 parameters
+     - Attention projections (query, key, value, and output): 1,048,576 parameters
+     - Query-scaling MLPs using 41,728 parameters
      - GELU MLP with layer sizes [512, 1024, 512] using 1,048,576 parameters
-     - 2-layer normalizations (512 dimensions) using 1,024 parameters
+     - 2 normalization layers (512 dimensions each) using 1,024 parameters
    - ICL transformer parameters: 51,357,696
    - Followed by an output layer normalization (512 dimensions) using 512 parameters
-9. **Output head** output shape is $n_{unk} \times C$
+9. **Output head**: the output shape is $n_{unk} \times C$
    - Many-class retrieval decoder with head dimension 64 and 6 heads:
      - Query projection (unknown embeddings, 512 to 384): 196,992 parameters
      - Key projection (train embeddings, 512 to 384): 196,992 parameters
+     - Query-scaling MLPs: 33,408 parameters
      - Initial class probability estimates.
      - Softmax
-   - Output head parameters: 393,984
+   - Output head parameters: 427,392
 
-In this summary, "unknown samples" refer to the data being predicted. 
+In total, there are 53,153,136 pretrained parameters. This count is the same regardless of the number of predictors, the number of categorical levels, or the number of classes (as long as $C \le C_{max}$). The vast majority of the parameters (`r round(51357696 / 53153136 * 100, 1)`%) are in the 24 ICL blocks.
 
-In total, there are 53,023,736 learned parameters that have already been estimated. This count is the same regardless of the number of predictors, the number of categorical levels, or the number of classes (as long as $C \le C_{max}$). The vast majority of the parameters (`r round(51357696 / 53023736 * 100, 1)`%) come from the 24 iterations of in-context learning. 
-
-The next set of subsections go into more detail for each phase of the model. 
+The following subsections go into more detail for each step of the model.
 
 #### Initial Internal Preprocessing {#sec-cls-pfn-preprocessing}
 
@@ -2645,7 +2641,7 @@ where $\boldsymbol{W}_{emb}$ is (128 × 6) and there are 128 bias terms. The 6 c
 
 The influence of the target classes is added to the cell embedding, but only for the training data. 
 
-Also, each outcome class is represented by a pre-learned 128-dimensional vector. These vectors are initialized to be orthonormal^[They have a length of one and have pairwise dot products of zero.], which keeps the classes maximally distinguishable at the start of training; they are then learned during pretraining. TabPFN has a hard limit on the number of classes, $C_{max}$, and creates a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. 
+Also, each outcome class is represented by a pre-learned 128-dimensional vector. These vectors are initialized to be orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ exceeds 128, only the first 128 can be mutually orthogonal; the rest start as random unit vectors.], which keeps the classes maximally distinguishable at the start of training; they are then learned during pretraining. TabPFN has a hard limit on the number of classes, $C_{max}$, and creates a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. 
 
 For the training data, the appropriate row of $\boldsymbol{Y}_{emb}$ is added to each cell embedding in that row (the same vector across all $p$ columns), nudging them toward the class associated with that row. The unknown data are kept as-is since their outcome values are unknown.
 
@@ -2896,10 +2892,10 @@ $$
 
 where each $\boldsymbol{e}$ is a vector of size $p_{emb} = 128$. 
 
-The column aggregator will now augment that data structure with some pretrained values that we'll call aggregation tokens^[Historically, these would be called "CLS tokens" where CLS was an abbreviation for the target classes. To avoid the connotation of being supervised, we'll call these aggregation tokens.] and denote them as $\boldsymbol{t}$. For TabPFN version 3, there are $k = 4$ tokens, each with a pretrained vector of $p_{emb} = 128$ learned parameter estimates. Now, for a given row, we have 
+The column aggregator will now augment that data structure with some pretrained values that we'll call aggregation tokens^[Historically, these would be called "CLS tokens" where CLS was an abbreviation for the target classes. To avoid the connotation of being supervised, we'll call these aggregation tokens.] and denote them as $\boldsymbol{t}$. For TabPFN version 3.0, there are $k = 4$ tokens, each with a pretrained vector of $p_{emb} = 128$ learned parameter estimates. Now, for a given row, we have 
 
 $$
-\boldsymbol{E}_i^+ = \bigl[\, \underbrace{\boldsymbol{t}_1, \dots, \boldsymbol{t}_4}_{k \text{ aggregation tokens}},\ \underbrace{\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip}}_{p \text{ embedding tokens}} \,\bigr]  \quad ((p + p_{agg}) \times p_{emb}).
+\boldsymbol{E}_i^+ = \bigl[\, \underbrace{\boldsymbol{t}_1, \dots, \boldsymbol{t}_4}_{k \text{ aggregation tokens}},\ \underbrace{\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip}}_{p \text{ embedding tokens}} \,\bigr]  \quad ((k + p) \times p_{emb}).
 $$
 
 The same values are prepended to each row. These columns will come into play during the attention process in this block. They are designed to help summarize features within a row of data in order to reduce and standardize the feature dimension. They are not unlike the inducing point vectors in the previous block. The aggregation tokens are designed to help aggregate the current data more effectively.  
@@ -2917,11 +2913,11 @@ The two traditional attention blocks have a straightforward set of steps:
 5. A standard MLP architecture with a layer containing 256 units and GELU activation. 
 6. Another residual connection to the data produced by Step 3. 
 
-The final block uses **columnar cross-attention**, in which the queries are the 4 aggregation-token positions of the sequence as it stands after the two self-attention blocks. By this point, the aggregation tokens have already absorbed information from the feature columns, so these are updated vectors rather than the original pretrained $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are the entire processed sequence (all $p + p_{agg}$ token positions).
+The final block uses **columnar cross-attention**, in which the queries are the 4 aggregation-token positions of the sequence as it stands after the two self-attention blocks. By this point, the aggregation tokens have already absorbed information from the feature columns, so these are updated vectors rather than the original pretrained $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are the entire processed sequence (all $k + p$ token positions).
 
-This final block is not bare attention; it has the same internal structure as the previous two. The cross-attention output is added to the aggregation tokens through a residual connection, followed by the usual MLP sub-layer: RMSNorm, an MLP with one hidden layer of 256 units (128 to 256 to 128) with GELU activation, and a second residual connection. After this, one final RMSNorm is applied to the reduced set of $p_{agg}$ vectors.
+This final block is not bare attention; it has the same internal structure as the previous two. The cross-attention output is added to the aggregation tokens through a residual connection, followed by the usual MLP sub-layer: RMSNorm, an MLP with one hidden layer of 256 units (128 to 256 to 128) with GELU activation, and a second residual connection. After this, one final RMSNorm is applied to the reduced set of $k$ vectors.
 
-Prior to this point, the number of tokens per row has been specific to the data set. After cross-attention, we have a smaller standard dimension. Now our data are $p_{agg} \times p_{emb} = 512$, and each cell still contains 128-dimensional vectors. The last step is to flatten the data within each row into a single vector of $p_{agg} = 512$ scalars. 
+Prior to this point, the number of tokens per row has been specific to the data set. After cross-attention, we have a smaller standard dimension. Now each row has $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. 
 
 #### In-Context Learning Blocks {#sec-cls-pfn-icl}
 
@@ -2932,7 +2928,7 @@ This block is the core of how this foundational model operates. Its process is v
 
 This identifies the training rows that the unknown rows most resemble and reweights them accordingly. 
 
-Before the first ICL block is applied, the target information is injected a second time. Recall from Section @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 5,120 target-encoder parameters counted earlier). The unknown rows again receive nothing.
+Before the first ICL block is applied, the target information is injected a second time. Recall from Section @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 81,920 target-encoder parameters counted earlier). The unknown rows again receive nothing.
 
 These label terms are what make the attention steps below informative. The unknown rows never carry target information themselves. Instead, when an unknown row attends to the training rows it most resembles, the content it retrieves includes those rows' label terms. The label information flows from the training rows to the unknown rows through the attention weights.
 
@@ -2968,7 +2964,7 @@ TabPFN uses separate linear operations with different pretrained weights to tran
 - The $n_{tr}$ training rows are the keys.
 - The values are a matrix of binary indicators generated from a one-hot encoding of the training outcome column, assuming that there are $C_{max}$ class levels. 
 
-This time, there are 6 attention heads, each using 64 separate columns. 
+This time, there are 6 attention heads, each using 64 separate columns. As in the ICL blocks, a query multiplier is computed before the softmax. 
 
 Since the values are binary and attention produces a weighted average of them, we can view the attended values as probability estimates [@watson1964smooth;@nadaraya1964estimating;@wang2022flexible]. These are produced for each head, and an overall average of the probability estimates is used for each row. At this point, we have an array of $n_{unk} \times C_{max}$ probability estimates. However, if our data has fewer than $C_{max}$ classes, all indicators for the extra classes have zero entries in every row of the value matrix. These produce probability estimates of absolute zero and can be discarded.
 
@@ -2978,7 +2974,7 @@ $$
 \eta_{ic} \;=\; \log\bigl(\max(\hat{p}_{ic}, \epsilon) + 3\epsilon\bigr).
 $$
 
-where $\epsilon = 10^{-5}$ is used to avoid $log(0)$. A final softmax estimate is used to produce the final class probability estimates. 
+where $\epsilon = 10^{-5}$ is used to avoid $log(0)$. These values are divided by a temperature (0.9 for this model), and a final softmax is used to produce the final class probability estimates. 
 
 ### In Context Learning Rate {#sec-cls-icl-rate}
 
@@ -3103,7 +3099,7 @@ Recall that, for simpler MLP models, @sec-nnet-preprocessing emphasized the need
 
 Interestingly, two other neural network models are shown in @fig-irrelevant-predictors: TabNet and TabPFN. TabNet [@arik2021tabnet] is a tabular deep learning model that "uses sequential attention to choose which features to reason from at each decision step." This happens separately for each row in the data. Generally speaking, "feature selection" refers to removing _original predictors_ from a model to make it more parsimonious and improve performance by eliminating extraneous predictors. TabNet's procedure is more akin to _embedding selection_, since it occurs midway through the network and cannot make the prediction process functionally independent of the original predictors. We can see from @fig-irrelevant-predictors that TabNet also suffers when noise columns are added to the training data. 
 
-TabPFN (versions 2 and 3), however, is not compromised in the same way. The reason is somewhat unclear since none of the traditional mechanisms for supervised feature selection are incorporated into the model. We can postulate a few reasons why this might be the case. 
+TabPFN (versions 2.5 and 3.0), however, is not compromised in the same way. The reason is somewhat unclear since none of the traditional mechanisms for supervised feature selection are incorporated into the model. We can postulate a few reasons why this might be the case. 
 
 One idea is that the algorithm used to generate the simulated training data biases the final model towards a sparser feature set. In @hollmann2025accurate, they note that 
 
