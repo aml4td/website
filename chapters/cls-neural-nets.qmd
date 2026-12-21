@@ -2532,9 +2532,10 @@ Training proceeded over 2 million iterations, each with a batch size of 64 data 
 
 We'll discuss how these models can handle non-informative or very weakly informative predictors in @sec-cls-pfn-features.  
 
+
 ### Model Structure {#sec-cls-pfn-model}
 
-What is the architecture of the pretrained model? This depends on the implementation. In this section, the details are driven by version 3.0 of TabPFN, specifically its default classification model. The inference code and pretrained weights can be inspected, and most of the details below come from doing so^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. Much less has been published about how the model was trained. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, there is very little written on why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3.0, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. For a broader perspective on these models, see @bilovs2026mechanistic.
+What is the architecture of the pretrained model? This depends on the implementation. In this section, the details follow version 3.0 of TabPFN, specifically its default classification model. The inference code and pretrained weights can be inspected, and most of the details below come from doing so^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. Much less has been published about how the model was trained. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, little is written about why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3.0, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. For a broader perspective on these models, see @bilovs2026mechanistic.
 
 A few of TabPFN's architectural settings are used in the notation below and may change in future versions:
 
@@ -2553,7 +2554,7 @@ Keeping to the same convention used previously, here is a summary of TabPFN's ne
    - Each of the 16 columns is mean-imputed and standardized
    - Output: a value and an indicator for each of the 16 columns, per data point.
 2. **Feature grouping** (no parameters)
-   - Each cell is replaced by a circular-shifted group of $g = 3$ sibling columns, concatenated with their 3 indicators, giving 6 values per cell.
+   - Each cell is replaced by a circularly shifted group of $g = 3$ sibling columns, concatenated with their 3 indicators, giving 6 values per cell.
 3. **Cell embedding layer** maps each cell's 6 values to a 128-dimensional vector:
    - Linear operation from 6 to 128: 896 parameters
    - Target-aware term: each training row's class vector, from a learned 160 × 128 table, is added to all of its cell embeddings, using 20,480 parameters
@@ -2599,15 +2600,15 @@ In total, there are 53,153,136 pretrained parameters. This count is the same reg
 
 One aspect of these models worth mentioning before digging into the details: the final prediction can be based on multiple estimators. This will be discussed more in @sec-cls-pfn-ensembles, but the idea is similar to ensembling models and is implemented differently from traditional ensemble methods. The current default in TabPFN and TabICL is to average the results of 8 estimators to make the final predictions. 
 
-The following subsections go into more detail for each step of the model.
+The following subsections detail each step of the model.
 
 #### Preprocessing {#sec-cls-pfn-preprocessing}
 
-There are two preprocessing stages to keep separate. First, the software that calls the network creates a prepared version of the predictor set before the values enter the neural network. Second, the neural network itself applies a fixed internal preprocessing step. The first stage can vary across estimators, while the second stage is part of the architecture described below. Both stages use statistics from the training set only.
+There are two preprocessing stages to keep separate. First, the software that calls the network creates a prepared version of the predictor set before the values enter the neural network. Second, the neural network itself applies a fixed internal preprocessing step. The first stage can vary across estimators, while the second stage is part of the architecture described below. Both stages use only statistics from the training set.
 
-For a single estimator, the first stage is fixed^[TabPFN 3.0 stores exactly two preprocessing configurations for this stage, and a single estimator always uses the first.]. Each numeric predictor is centered by its median and scaled by its interquartile range. The scaled values are then smoothly compressed so that they remain within $\pm 3$. Qualitative predictors are converted to integer codes. This stage also appends a small number of low-rank linear summaries of the full predictor set, similar in spirit to principal components, and a column that identifies each row so that duplicated rows can be distinguished. Missing values are left as they are.
+For a single estimator, the first stage is fixed^[TabPFN 3.0 stores exactly two preprocessing configurations for this stage, and a single estimator always uses the first.]. Each numeric predictor is centered by its median and scaled by its interquartile range. The scaled values are then smoothly compressed to remain within $\pm 3$. Qualitative predictors are converted to integer codes. This stage also appends a small number of low-rank linear summaries of the full predictor set, similar in spirit to principal components, and a column that identifies each row so that duplicated rows can be distinguished. Missing values are left as they are.
 
-When two or more estimators are used, the preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase the diversity of the ensemble. Half of the estimators instead replace every predictor by its percentile so that it has an approximately uniform distribution, and no low-rank summaries are added. Other configuration options, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
+When two or more estimators are used, preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase ensemble diversity. Half of the estimators instead replace each predictor with its percentile so it has an approximately uniform distribution, and no low-rank summaries are added. Other configuration options, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
 
 After this estimator-level preprocessing, the internal preprocessing begins. Each entry of the predictor table is conceptualized as a _cell_. Every value is transformed into a two-element representation containing the predictor value and a numeric code indicating its completeness. Possible codes are:
 
@@ -2620,13 +2621,13 @@ In other words, each cell of the prepared data has a value channel and a complet
 
 Next, every non-finite value is mean-imputed using the column means of the complete (finite) values from the training set. Only the predictor values are altered; the completeness codes are never imputed or rescaled.
 
-Finally, a centering-and-scaling step is applied to every column using statistics from the imputed training set, and extreme results are truncated at $\pm 100$. This replaces the location and scale from the first stage; what remains of that stage is the change in the shape of each distribution. Because the imputation mean equals the complete-case column mean, it is subtracted back out during centering, so the value channel for every entry that was originally missing ends up encoded as zero. The completeness channel still records whether that zero came from an observed value or a missing value.
+Finally, a centering-and-scaling step is applied to every column using statistics from the imputed training set, and extreme results are truncated at $\pm 100$. This replaces the location and scale from the first stage; what remains is the change in the shape of each distribution. Because the imputation mean equals the complete-case column mean, it is subtracted back out during centering, so the value channel for every entry that was originally missing ends up encoded as zero. The completeness channel still records whether that zero came from an observed value or a missing value.
 
 #### Feature Groupings {#sec-cls-pfn-feature-grouping}
 
 At this point, the data columns are no longer the original predictors. Preprocessing has transformed them, appended a few derived columns, and placed everything in a random order. To avoid confusion, we'll use _feature_ to mean one of the columns that the network receives and reserve _predictor_ for the original data. There are slightly more features than the $p$ predictors but, as before, we'll write the dimensions using $p$ for simplicity.
 
-The next step in the network, described in @sec-cls-pfn-distribution, works on one feature at a time: each cell is re-expressed according to where its value falls among the other rows of the same feature. This creates a problem. The network has no parameters that belong to a specific feature, so the only thing that it knows about a feature is the distribution of its values. If we examine one predictor at a time and two features have the same distribution, a value of 0.9 in one is represented in exactly the same way as a value of 0.9 in the other. The network can see that a row has a large value and a small value, but it has lost track of which feature each one came from. If only one of those features is related to the outcome, that distinction is important. 
+The next step in the network, described in @sec-cls-pfn-distribution, works on one feature at a time: each cell is re-expressed according to where its value falls among the other rows of the same feature. This creates a problem. The network has no parameters that belong to a specific feature, so it only knows a feature through the distribution of its values. If we examine one predictor at a time and two features have the same distribution, a value of 0.9 in one is represented in exactly the same way as a value of 0.9 in the other. The network can see that a row has a large value and a small value, but it has lost track of which feature each one came from. If only one of those features relates to the outcome, that distinction matters. 
 
 @tbl-collapse-before shows a small example with four features that have each been converted to percentiles, so that all four have the same uniform distribution. The first two rows are identical except that the values of $F_1$ and $F_2$ are exchanged. Taking one feature at a time, the cell for $F_1$ in the first row and the cell for $F_2$ in the second row are indistinguishable: both hold 0.9, and both sit at the same place in the same distribution.
 
@@ -2638,13 +2639,13 @@ The next step in the network, described in @sec-cls-pfn-distribution, works on o
 ::::: {.column width="50%"}
 
 | Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
-|:--|:-:|:-:|:-:|:-:|
-| 1 | 0.9 | 0.1 | 0.5 | 0.3 |
-| 2 | 0.1 | 0.9 | 0.5 | 0.3 |
-| 3 | 0.4 | 0.7 | 0.2 | 0.8 |
-| 4 | 0.6 | 0.3 | 0.9 | 0.1 |
-| 5 | 0.2 | 0.8 | 0.7 | 0.6 |
-| 6 | 0.7 | 0.4 | 0.1 | 0.5 |
+|:----|:-----:|:-----:|:-----:|:-----:|
+| 1   |  0.9  |  0.1  |  0.5  |  0.3  |
+| 2   |  0.1  |  0.9  |  0.5  |  0.3  |
+| 3   |  0.4  |  0.7  |  0.2  |  0.8  |
+| 4   |  0.6  |  0.3  |  0.9  |  0.1  |
+| 5   |  0.2  |  0.8  |  0.7  |  0.6  |
+| 6   |  0.7  |  0.4  |  0.1  |  0.5  |
 
 : Six rows of four features that share the same distribution. {#tbl-collapse-before}
 
@@ -2657,7 +2658,7 @@ The next step in the network, described in @sec-cls-pfn-distribution, works on o
 
 @qu2026tabiclv2 call this _representation collapse_: features that should be distinct collapse into a single representation. It is not an unusual situation. The percentile transformation of @sec-cls-pfn-preprocessing produces it for every numeric predictor, and binary features with similar frequencies are another example.
 
-TabPFN's remedy, adopted from TabICL, is to place the values of $g = 3$ features in each cell instead of one. The cells in position $j$ receive the values of the features that are one, two, and four positions after it, returning to the first feature when the end is reached^[The publications describe this differently. @qu2026tabiclv2 and @grinsztajn2026tabpfn define the group for feature $j$ as features $j$, $j + 1$, and $j + 3$. The software produces the same sets of three features but stores each one position earlier, so a feature's own value is generally not in its own position.]. There is still one group per position, so the dimensions of the data do not change, but each cell now holds three values and their three completeness codes for a total of six numbers.
+TabPFN's remedy, adopted from TabICL, is to place the values of $g = 3$ features in each cell instead of one. The cells in position $j$ receive the values of the features that are one, two, and four positions after it, returning to the first feature when the end is reached^[The publications describe this differently. @qu2026tabiclv2 and @grinsztajn2026tabpfn define the group for feature $j$ as features $j$, $j + 1$, and $j + 3$. The software produces the same sets of three features but stores each one position earlier, so a feature's own value is generally not in its own position.]. There is still one group per position, so the data dimensions do not change, but each cell now holds three values and their three completeness codes, for a total of six numbers.
 
 The assignment follows a fixed rule and involves no randomness. The software makes three copies of the data, circularly shifts their columns by $2^0 = 1$, $2^1 = 2$, and $2^2 = 4$ positions, and stacks the results. With the features numbered from 1 to $p$, the group in position $j$ is
 
@@ -2683,14 +2684,14 @@ $$
 
 ::::: {.column width="70%"}
 
-| Row | $G_1$ | $G_2$ | $G_3$ | $G_4$ |
-|:--|:-:|:-:|:-:|:-:|
-| 1 | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) | (0.9, 0.1, 0.3) |
-| 2 | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) | (0.1, 0.9, 0.3) |
-| 3 | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) | (0.4, 0.7, 0.8) |
-| 4 | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) | (0.6, 0.3, 0.1) |
-| 5 | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) | (0.2, 0.8, 0.6) |
-| 6 | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) | (0.7, 0.4, 0.5) |
+| Row |      $G_1$      |      $G_2$      |      $G_3$      |      $G_4$      |
+|:----|:---------------:|:---------------:|:---------------:|:---------------:|
+| 1   | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) | (0.9, 0.1, 0.3) |
+| 2   | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) | (0.1, 0.9, 0.3) |
+| 3   | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) | (0.4, 0.7, 0.8) |
+| 4   | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) | (0.6, 0.3, 0.1) |
+| 5   | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) | (0.2, 0.8, 0.6) |
+| 6   | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) | (0.7, 0.4, 0.5) |
 
 : The rows from @tbl-collapse-before after grouping. Each position holds the values of the features one, two, and four positions after it. {#tbl-collapse-after}
 
@@ -2705,7 +2706,7 @@ Every feature appears in three groups. The shifts of one, two, and four position
 
 Since preprocessing has already placed the features in an estimator-specific random order, the companions of a feature are arbitrary. They are not the neighboring predictors in the original data, and the grouping does not exploit any natural ordering of the predictors. It also means that a different ordering produces different groups, which is one reason that these models are sensitive to the order of the predictors (see @sec-cls-pfn-ensembles).
 
-Grouping is not the only protection against collapse. The class information that is added in the next section and the position information used in @sec-cls-pfn-aggregation also help to keep features distinct. Perhaps for this reason, the benefit of grouping is modest; @qu2026tabiclv2 report that it yields smaller gains than their other changes and that groups larger than three did not help.
+Grouping is not the only protection against collapse. The class information added in the next section and the position information used in @sec-cls-pfn-aggregation also help keep features distinct. Perhaps for this reason, the benefit of grouping is modest; @qu2026tabiclv2 report that it yields smaller gains than their other changes and that groups larger than three did not help.
 
 #### Initial Cell and Target Embeddings {#sec-cls-pfn-initial-embedding}
 
@@ -2717,7 +2718,7 @@ $$
 
 where $\boldsymbol{W}_{emb}$ is $128 \times 6$ and $\boldsymbol{b}_{emb}$ has 128 entries. The projection mixes the grouped values and completeness codes immediately; after this point, missingness is no longer carried as a separate channel.
 
-For classification, label information is then added to the training rows only. The reason is that the next two stages summarize the data: first within each feature and then within each row. If those summaries were made without the outcome, they could only describe the overall distribution of a feature. By including the class at this point, the network can represent how a feature's values differ between classes and can judge which features are relevant before any information is discarded [@qu2026tabiclv2]. It also helps with the representation collapse problem of the previous section, since two features with the same distribution probably have different relationships with the outcome.
+For classification, label information is then added to the training rows only. The next two stages summarize the data: first within each feature and then within each row. Without the outcome, those summaries could only describe the overall distribution of a feature. By including the class at this point, the network can represent how a feature's values differ between classes and can judge which features are relevant before any information is discarded [@qu2026tabiclv2]. It also helps with the representation collapse problem of the previous section, since two features with the same distribution probably have different relationships with the outcome.
 
 Each outcome class is represented by a learned 128-dimensional vector, up to the class limit $C_{max} = 160$. These vectors form a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. The table is initialized so that the first 128 class vectors are orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ is larger than 128, the remaining class vectors start as random unit vectors.]; all of the vectors are then learned during pretraining. When multiple estimators are used, the classes may be matched to different rows of the table in each one. Regardless of the ordering, each training row receives the vector that corresponds to its observed class. 
 
@@ -2735,9 +2736,9 @@ Before proceeding, recall that each cell in our ($n \times p$) array is now a 12
 
 The feature-distribution embedder serves several purposes. First, it adds context about each feature's distribution. A value of 1.5 means something different in a symmetric feature than in a strongly skewed or bimodal one. Preprocessing has already fixed the location and scale. This step augments each cell with a learned description of where its value falls relative to the training rows in the same feature position. Unlike the fixed centering/scaling used in preprocessing, this is achieved through a learned, nonlinear mechanism whose parameters were tuned during pretraining on a large number of synthetic datasets with widely varying distributions.
 
-Second, this process will use a version of row attention (@sec-cls-row-attention). This produces a learned co-representation for one feature position at a time. Each cell's embedding is re-expressed as a learned function of itself and the training rows in its column. Unknown rows never influence the training rows or one another, so the embedding of an unknown row does not depend on which other unknown rows are processed with it. 
+Second, this process will use a version of row attention (@sec-cls-row-attention). This produces a learned co-representation for one feature position at a time. Each cell's embedding is re-expressed as a learned function of itself and the training rows in its column. Unknown rows never influence the training rows or one another, so an unknown row's embedding does not depend on which other unknown rows are processed with it. 
 
-The model will eventually have to compare rows from the training set to rows from the unknown set. This application of attention sets up an apples-to-apples comparison between the two that will occur during the in-context learning portion of the model.
+The model will eventually have to compare training rows with unknown rows. This application of attention sets up an apples-to-apples comparison between the two that will occur during the model's in-context learning.
 
 The attention process used here is a little different from the two previously described. We previously focused on _self_-attention, where the same data supply the queries, keys, and values. In our current situation, *cross-attention* uses one data source for the queries and another for the keys and values.
 
@@ -2746,17 +2747,17 @@ TabPFN uses three induced self-attention blocks for its feature-distribution emb
 - Stage 1, where inducing points attend to training rows.
 - Stage 2, where all rows attend to the results of Stage 1.
 
-Stage 1 has its own pretrained set of learned query inputs, denoted as $\boldsymbol{\Theta}$, that is $128 \times 128$. These $n_{ind} = 128$ rows are the inducing vectors^[That the number of inducing vectors ($n_{ind}=128$) equals the embedding dimension ($p_{emb}=128$) is coincidental.]. They are the same for every dataset and every feature, and can be thought of as 128 questions that the network has learned to ask of any feature. The values in $\boldsymbol{\Theta}$ are used as the query data for attention, while our embeddings serve as the keys and values (as we'll see shortly). Since there are three blocks, there are distinct $\boldsymbol{\Theta}$ matrices for each.
+Stage 1 has its own pretrained set of learned query inputs, denoted as $\boldsymbol{\Theta}$, which is $128 \times 128$. These $n_{ind} = 128$ rows are the inducing vectors^[That the number of inducing vectors ($n_{ind}=128$) equals the embedding dimension ($p_{emb}=128$) is coincidental.]. They are the same for every dataset and every feature, and you can think of them as 128 questions the network has learned to ask about any feature. The values in $\boldsymbol{\Theta}$ are used as the query data for attention, while our embeddings serve as the keys and values (as we'll see shortly). Since there are three blocks, each has its own distinct $\boldsymbol{\Theta}$ matrix.
 
-Both stages use row attention. Within a single feature position (column), the rows attend to one another. This is done indirectly here by having the inducing points $\boldsymbol{\Theta}$ attend to the training rows' embeddings for that column. The reason is computational. Direct row attention would require an $n \times n$ matrix of attention weights for every column. Routing the computations through a small, fixed number of inducing points requires $n_{ind} \times n_{tr}$ and $n \times n_{ind}$ matrices instead, so the cost grows linearly with the number of rows.
+Both stages use row attention. Within a single feature position (column), the rows attend to one another. Here, this is done indirectly by having the inducing points $\boldsymbol{\Theta}$ attend to the training rows' embeddings for that column. The reason is computational. Direct row attention would require an $n \times n$ attention matrix for every column. Routing the computations through a small, fixed number of inducing points instead requires $n_{ind} \times n_{tr}$ and $n \times n_{ind}$ matrices, so the cost grows linearly with the number of rows.
 
 Stage 1 is the first action: cross-attention between the inducing points and the $n_{tr}$ training points. This produces an array of size $n_{ind} \times p_{emb}$ ($128 \times 128$) for each column, containing the attended inducing vectors. There is one vector per inducing point, each built from a weighted average of the training rows' embeddings for that column, with weights reflecting how strongly each training row matched that inducing point. We'll label the results as $\boldsymbol{H}_{prot}$. Unlike $\boldsymbol{\Theta}$, they are specific to our data and are similar to _prototype points_. Prototypes in machine learning are vectors chosen or estimated to represent a distribution [@HastieEtAl2017, chapt. 13]. These can be data points selected from a sample or estimated. $\boldsymbol{H}_{prot}$ can be thought of as a fixed-size set of distributional reference values. Since it depends only on the training set, it can be computed once and reused for any unknown samples.
 
-Stage 2 begins once $\boldsymbol{H}_{prot}$ has been computed, and the roles change. The queries are now the cell embeddings that entered the block, for every row (training and unknown), and $\boldsymbol{H}_{prot}$ supplies the keys and values. Each cell's embedding is updated using a weighted combination of the reference values for its column. The output of Stage 2 is the output of the block. It has the same dimensions as the block's input: one 128-dimensional vector for each cell.
+Stage 2 begins once $\boldsymbol{H}_{prot}$ has been computed, and the roles change. The queries are now the cell embeddings that entered the block, for every row (training and unknown), and $\boldsymbol{H}_{prot}$ supplies the keys and values. Each cell's embedding is updated using a weighted combination of the reference values for its column. The output of Stage 2 is the block's output. It has the same dimensions as the block's input: one 128-dimensional vector for each cell.
 
-Recall that the training rows' embeddings include their class vectors. The summary in $\boldsymbol{H}_{prot}$ is therefore not just a description of the feature's distribution; it describes how the feature's values are distributed within each class. When the unknown rows attend to $\boldsymbol{H}_{prot}$ in Stage 2, this is the first point at which they receive information about the outcome.
+Recall that the training rows' embeddings include their class vectors. The summary in $\boldsymbol{H}_{prot}$ therefore not only describes the feature's distribution; it also describes how the feature's values are distributed within each class. When the unknown rows attend to $\boldsymbol{H}_{prot}$ in Stage 2, this is the first point at which they receive outcome information.
 
-The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. The real process operates on 128-dimensional embeddings that include the class information. The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't have perfect fidelity to the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process.
+The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. The real process operates on 128-dimensional embeddings that include the class information. The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't perfectly match the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process.
 
 @fig-cross-attention-1 shows a simplified low-dimensional example with two classes. The left panel shows a small training set (solid points) with two classes and two distributions resembling interleaved crescents. The axes represent two embeddings. The empty circles are nine inducing points^[We chose these inducing points to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.]. The patterns indicate that the inducing points know nothing about any training set; several sit in regions with no training rows at all. In this example, we simplify the computations by using a very small embedding size, setting the attention matrices to the identity matrix (e.g., $\boldsymbol{W}_{q} = \boldsymbol{I}$), and omitting a few ancillary steps.
 
@@ -2890,7 +2891,7 @@ stage_2_orig + stage_2_1 + stage_2_2
 
 @fig-cross-attention-2 shows Stage 2. The left panel again shows the training set along with two points in empty squares. These points show how cross-attention can move data points toward the training set. The empty square on the left is a training point, while the one on the right represents a new, unknown sample. The middle panel focuses on the training set point; its projection is very close to the original since it is already consistent with itself. The solid black points are the Stage 1 prototype states, and their size indicates how much attention weight they receive from the point being updated. Here, the inducing points near the training point in question have relatively high weights. On the right, the same process is applied to the unknown sample, whose value is far from the training set. Only two nearby inducing points have high weight and pull the unknown to be just on the outskirts of the training set. 
 
-The literature often describes operations like these as "distribution-aware." Beyond the anthropomorphizing, this term doesn't really describe what is occurring. The inducing vectors in $\boldsymbol{\Theta}$ are learned during pretraining and are the same for every dataset and every feature. The answers to the questions that they pose, $\boldsymbol{H}_{prot}$, are specific to the feature and act as its prototypes: "stand-ins" that give a fixed-size summary of how the training rows are distributed.
+The literature often describes operations like these as "distribution-aware." Beyond the anthropomorphizing, this term doesn't really describe what is happening. The inducing vectors in $\boldsymbol{\Theta}$ are learned during pretraining and are the same across datasets and features. The answers to the questions that they pose, $\boldsymbol{H}_{prot}$, are specific to the feature and act as its prototypes: "stand-ins" that give a fixed-size summary of how the training rows are distributed.
 
 ::: {.important-box}
 In this simplified version, the first stage of cross-attention coerced our inducing points' distribution to resemble the observed data. It recontextualized the inducing points to _our_ data. 
@@ -2898,11 +2899,11 @@ In this simplified version, the first stage of cross-attention coerced our induc
 The second stage does the same thing in reverse, using our observed data. It pulls our data to the more realistic prototypes. The blended values are added to the row's own vector (the residual connection). This preserves the original information and adds more context about which prototypes it resembled and how strongly.
 :::
 
-Now we will describe the actual process and all of its operations. The process starts by normalizing the inducing points and our observed features. TabPFN uses RMSNorm to do this. The un-normalized values are kept for the residual connections.
+Now we describe the process and its operations. The process starts by normalizing the inducing points and our observed features. TabPFN uses RMSNorm to do this. We keep the unnormalized values for the residual connections.
 
-After normalization, Stage 1 occurs. The inducing points and the attention parameter matrices have all been estimated during pretraining. Operationally, the attention is split across 8 heads. Each head has its own projections that map the full 128-dimensional vectors to 16 dimensions, so the $128 \times 128$ matrices $\boldsymbol{W}_q$, $\boldsymbol{W}_k$, and $\boldsymbol{W}_v$ can be viewed as eight $128 \times 16$ matrices placed side by side. Each head computes its own attention weights and attended values.
+After normalization, Stage 1 occurs. The inducing points and attention parameter matrices are all estimated during pretraining. Operationally, the attention is split across 8 heads. Each head has its own projections that map the full 128-dimensional vectors to 16 dimensions, so the $128 \times 128$ matrices $\boldsymbol{W}_q$, $\boldsymbol{W}_k$, and $\boldsymbol{W}_v$ can be viewed as eight $128 \times 16$ matrices placed side by side. Each head computes its own attention weights and attended values.
 
-One extra step occurs before the attention weights are computed. With a softmax, the weights must sum to one across all $n_{tr}$ training rows. As the training set grows, the weights are spread over more rows, and the attention can lose focus. To counter this, each projected query is multiplied, element by element, by a learned factor. The factor is the product of the results of two small MLP submodels: one takes $\log(n_{tr})$ as its only input and the other takes the query itself. Larger queries produce larger dot products and, therefore, a more concentrated set of weights. The softmax is then applied as usual. The attended values from the 8 heads are concatenated and passed through a final linear projection. The results are denoted as $\boldsymbol{\Theta}_a$.
+One extra step occurs before the attention weights are computed. With a softmax, the weights must sum to one across all $n_{tr}$ training rows. As the training set grows, the weights are spread over more rows, and the attention can lose focus. To counter this, each projected query is multiplied, element by element, by a learned factor. The factor is the product of the results of two small MLP submodels: one takes $\log(n_{tr})$ as its only input, and the other takes the query itself. Larger queries produce larger dot products and, therefore, a more concentrated set of weights. The softmax is then applied as usual. The attended values from the 8 heads are concatenated and passed through a final linear projection. We denote the results as $\boldsymbol{\Theta}_a$.
 
 The newly adjusted inducing points $\boldsymbol{\Theta}_a$ are then combined with a residual connection to their values (pre-normalization), producing $\boldsymbol{\Theta}_r$. These values are then used in an MLP that first re-normalizes them, then passes them through a hidden layer with 256 units and GELU activation (see @fig-relu-activations). The resulting features are then added back to $\boldsymbol{\Theta}_r$ to produce our new inducing points previously labeled as $\boldsymbol{H}_{prot}$. This concludes Stage 1.
 
@@ -2923,7 +2924,7 @@ The two primary goals of the column aggregator module are:
 
 For the first point, note that this module works on one row at a time. No information moves between rows here.
 
-The second point is interesting. In our data, the number of columns $p$ will vary across datasets. The earlier parts of the network don't mind, since they apply the same weights to every cell or column. However, the in-context learning blocks that come next require each row to be a single vector of a fixed length. This part of the network resolves that mismatch. 
+The second point is interesting. In our data, the number of columns $p$ will vary across datasets. The earlier parts of the network don't mind, since they apply the same weights to every cell or column. However, the in-context learning blocks that follow require each row to be a single vector of fixed length. This part of the network resolves that mismatch. 
 
 Let's look at where we currently are. Coming into this module, our embedding data are still ($n \times p$) where each cell in that array is a 128-dimensional vector. For each row, the embedding data are
 
@@ -2941,9 +2942,9 @@ $$
 
 The same initial `[CLS]` token values are prepended to each row. During attention, these tokens provide designated positions that can collect information from the feature tokens, reducing a variable-length feature sequence to a fixed number of row-summary vectors. They are similar in spirit to the inducing vectors in the previous block, but their role is different: inducing vectors summarize a feature distribution across rows, while `[CLS]` tokens summarize features within a single row.  
 
-On its own, attention treats a row's feature tokens as an unordered set: permute the feature tokens and the corresponding outputs permute with them, while the `[CLS]` summaries have no direct way to know which position a feature occupied. To give each feature token a position within the estimator's current feature order, the attention in this module applies rotary positional embeddings, called RoPE [@su2024roformer]. RoPE rotates query and key vectors using position-dependent angles, so attention scores can depend on relative token positions. This matters because the model has no per-feature parameters. The same pretrained weights process every feature of every dataset, so position in the current feature order is the only "address" available for telling otherwise similar feature tokens apart. The `[CLS]` tokens occupy the first $k$ positions of the same sequence, so a summary can also depend on where a feature token sits relative to it. The order of the features is random, but relative positions are still informative: because of the grouping in @sec-cls-pfn-feature-grouping, tokens that are close to one another share some of their features. RoPE adds no learned parameters and can be evaluated for variable sequence lengths. 
+On its own, attention treats a row's feature tokens as an unordered set: permute the feature tokens and the corresponding outputs permute with them, while the `[CLS]` summaries have no direct way to know which position a feature occupied. To give each feature token a position within the estimator's current feature order, the attention process in this module applies rotary positional embeddings, called RoPE [@su2024roformer]. RoPE rotates query and key vectors using position-dependent angles, so attention scores can depend on relative token positions. This matters because the model has no per-feature parameters. The same pretrained weights process every feature of every dataset, so position in the current feature order is the only "address" available for telling otherwise similar feature tokens apart. The `[CLS]` tokens occupy the first $k$ positions of the same sequence, so a summary can also depend on where a feature token sits relative to it. The order of the features is random, but relative positions are still informative: because of the grouping in @sec-cls-pfn-feature-grouping, tokens that are close to one another share some of their features. RoPE adds no learned parameters and can be evaluated for variable sequence lengths. 
 
-The primary operation in this module is a sequence of three column attention blocks. They have the same structure but separate parameters, and are very similar to previous discussions. Each block has a straightforward set of steps: 
+The primary operation in this module is a sequence of three column attention blocks. They have the same structure but separate parameters, and are very similar to those in previous discussions. Each block has a straightforward set of steps: 
 
 1. Normalize the augmented data (RMSNorm, in this case).
 2. Column-based self-attention with RoPE, using 8 heads of dimension 16 (as before).
@@ -2952,11 +2953,11 @@ The primary operation in this module is a sequence of three column attention blo
 5. A standard MLP architecture with a layer containing 256 units and GELU activation. 
 6. Another residual connection to the data produced by Step 3. 
 
-Unlike the first stage of the previous module, there is no query multiplier before the softmax.
+Unlike the first stage of the previous module, no query multiplier appears before the softmax.
 
 The third block takes a shortcut. Only the $k = 4$ `[CLS]` positions are needed after this module, so the last block computes its results for those positions alone. The queries are the four `[CLS]` vectors as they stand after the first two blocks. By this point, they have already absorbed information from the features, so they are no longer the original learned $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are still the entire processed sequence (all $k + p$ token positions). The results are the same as running the block on the whole sequence and discarding the feature tokens. After this, one final RMSNorm is applied to the reduced set of $k$ vectors.
 
-Prior to this point, the number of tokens per row has been specific to the dataset. After the last block, every row has the same dimension: $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. The choice of $k$ therefore sets the width of the rest of the network, since 512 is the dimension used by all of the ICL blocks. 
+Before this point, the number of tokens per row depends on the dataset. After the last block, every row has the same dimension: $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. The choice of $k$ therefore sets the width of the rest of the network, since 512 is the dimension used by all of the ICL blocks. 
 
 #### In-Context Learning Blocks {#sec-cls-pfn-icl}
 
@@ -2967,7 +2968,7 @@ This module is the core of how this foundational model operates. Its operations 
 
 Each block forms queries from every row and keys/values from the training rows. The attention weights indicate which training rows are most relevant to each query row, and the block adds back a learned projection of the attended training-row values.
 
-This applies to the training rows as well as the unknown rows. In each block, the training rows attend to one another, so their representations are refined from block to block. The unknown rows follow along, attending to the current state of the training rows. As in @sec-cls-pfn-distribution, unknown rows never influence the training rows or one another, so the result for an unknown row does not depend on which other rows are being predicted.
+This applies to both the training rows and the unknown rows. In each block, the training rows attend to one another, so their representations are refined from block to block. The unknown rows follow along, attending to the current state of the training rows. As in @sec-cls-pfn-distribution, unknown rows never influence the training rows or one another, so the result for an unknown row does not depend on which other rows are being predicted.
 
 Before the first ICL block is applied, the target information is injected a second time. Recall from @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since passed through the feature-distribution embedder and been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 81,920 target-encoder parameters counted earlier). The unknown rows again receive nothing.
 
@@ -2996,7 +2997,7 @@ The output of this module is the pair of arrays for the training rows ($n_{tr} \
 
 #### Output Head {#sec-cls-pfn-output}
 
-At this point, we are ready to translate our embeddings to class probability estimates for the unknown samples. For a more conventional model, we would linearly project the embeddings into $C$ columns and then apply softmax to obtain probability-like outputs. 
+At this point, we can translate our embeddings into class probability estimates for the unknown samples. For a more conventional model, we would linearly project the embeddings into $C$ columns and then apply softmax to obtain probability-like outputs. 
 
 Although the ICL process has indirectly used our target embeddings (via the training rows), we'll use cross-attention again to solve the problem. 
 
@@ -3008,7 +3009,7 @@ TabPFN uses separate linear operations with different pretrained weights to tran
 
 This time, there are 6 attention heads, each with a dimension of 64. In the default classifier checkpoint used here, the decoder also applies the learned query multiplier before the softmax. 
 
-Since the values are binary and attention produces a weighted average of them, we can view the attended values as initial class-probability estimates [@watson1964smooth;@nadaraya1964estimating;@wang2022flexible]. These are produced for each head, and an overall average of the estimates is used for each row. Conceptually, this gives us an array of $n_{unk} \times C_{max}$ probability estimates. In the implementation, the one-hot values are computed in class chunks and padded to the architectural width. For a data set with fewer than $C_{max}$ classes, the extra class positions receive no training-row votes and are discarded before producing the final probabilities.
+Since the values are binary and attention produces a weighted average of them, we can view the attended values as initial class-probability estimates [@watson1964smooth;@nadaraya1964estimating;@wang2022flexible]. These are produced for each head, and we use an overall average of the estimates for each row. Conceptually, this gives us an array of $n_{unk} \times C_{max}$ probability estimates. In the implementation, the one-hot values are computed in class chunks and padded to the architectural width. For a data set with fewer than $C_{max}$ classes, the extra class positions receive no training-row votes and are discarded before producing the final probabilities.
 
 The remaining initial estimates are converted to log-transformed scores
 
@@ -3016,11 +3017,11 @@ $$
 \eta_{ic} \;=\; \log\bigl(\max(\hat{p}_{ic}, \epsilon) + 3\epsilon\bigr).
 $$
 
-where $\epsilon = 10^{-5}$ is used to avoid $\log(0)$. These retained scores are divided by a temperature (0.9 for this model), and a final softmax over the retained class columns is used to produce the final class probability estimates. 
+where $\epsilon = 10^{-5}$ is used to avoid $\log(0)$. We divide these retained scores by a temperature (0.9 for this model) and apply a final softmax over the retained class columns to produce the final class probability estimates. 
 
 ### In Context Learning Rate {#sec-cls-icl-rate}
 
-The most important part of the architecture is the ICL module. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide to the model for it to learn the correct context? Foundational models can be very computationally expensive, even during prediction, and it makes sense to understand how performance changes as more of our project's training data is used to "prime the pump." 
+The ICL module is the most important part of the architecture. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide for the model to learn the correct context? Foundational models can be computationally expensive, even during prediction, so it makes sense to understand how performance changes as we use more of our project's training data to "prime the pump." 
 
 To better understand, the forestation training set was sampled in various sizes, and these data were used to initialize the model. To measure performance, out-of-sample predictions were generated^[Unfortunately, using the test set.], and the Brier score and the area under the ROC curve were computed. This was repeated 25 times, and the random numbers used to sample the training set were standardized so that both implementations used the same data in each replicate. 
 
