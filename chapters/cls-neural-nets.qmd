@@ -2576,7 +2576,7 @@ Keeping to the same convention used previously, here is a summary of TabPFN's ne
      - GELU MLP with layer sizes [128, 256, 128] using 65,536 parameters
      - 2 normalization layers (128 dimensions each) using 256 parameters
    - Column aggregator parameters: 394,624
-6. **Flatten to the ICL dimension** (no parameters): the 4 aggregation vectors are concatenated into a per-row embedding of dimension 4 × 128 = 512.
+6. **Flatten to the ICL dimension** (no parameters): the 4 `[CLS]` vectors are concatenated into a per-row embedding of dimension 4 × 128 = 512.
 7. **In-context (ICL) target encoder**: each training row's class label is added to its 512-dimensional embedding via a learned 160 × 512 embedding table, using 81,920 parameters.
 8. **ICL transformer**: 24 blocks with the same structure but separate parameters and 8 attention heads (head dimension 64), where all rows attend to the training rows only. The output dimension is 512 for each row.
    - Each block, using 2,139,904 parameters:
@@ -2918,12 +2918,14 @@ This two-stage process repeats in each of the three consecutive blocks, with eac
 
 The two primary goals of the column aggregator module are: 
 
-- Enact columnar self-attention to add more model capacity.
-- Regardless of the original dimensions of the data, pool/flatten the data to a smaller but standardized dimension.
+- Let the features within a row interact. Until now, each feature position has been processed separately.
+- Regardless of the number of features, reduce each row to a representation with a fixed size.
 
-The second point is interesting. In our data, the number of columns $p$ will vary across datasets. However, the foundational model has been trained with specific fixed dimensions. This part of the network is here to rectify this discontinuity. 
+For the first point, note that this module works on one row at a time. No information moves between rows here.
 
-Data-wise, let's look at where we currently are. Coming into this module, our embedding data are still ($n \times p$) where each cell in that array is a 128-dimensional vector. For each row, the embedding data are
+The second point is interesting. In our data, the number of columns $p$ will vary across datasets. The earlier parts of the network don't mind, since they apply the same weights to every cell or column. However, the in-context learning blocks that come next require each row to be a single vector of a fixed length. This part of the network resolves that mismatch. 
+
+Let's look at where we currently are. Coming into this module, our embedding data are still ($n \times p$) where each cell in that array is a 128-dimensional vector. For each row, the embedding data are
 
 $$
 \boldsymbol{E}_i = \bigl[\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip} \bigr] \quad (p \times p_{emb})
@@ -2931,7 +2933,7 @@ $$
 
 where each $\boldsymbol{e}$ is a vector of size $p_{emb} = 128$. 
 
-The column aggregator will now augment that data structure with a small set of learned `[CLS]` tokens, as described in @sec-cls-row-attention, and denote them as $\boldsymbol{t}$. For TabPFN version 3.0, there are $k = 4$ tokens, each a learned vector of length $p_{emb} = 128$. Now, for a given row, we have 
+The column aggregator will now augment that data structure with a small set of learned `[CLS]` tokens, as described in @sec-cls-row-attention, which we'll denote as $\boldsymbol{t}$. For $k = 4$ tokens, the result is a learned vector of length $p_{emb} = 128$. Now, for a given row, we have 
 
 $$
 \boldsymbol{E}_i^+ = \bigl[\, \underbrace{\boldsymbol{t}_1, \dots, \boldsymbol{t}_4}_{k \text{ [CLS] tokens}},\ \underbrace{\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip}}_{p \text{ feature tokens}} \,\bigr]  \quad ((k + p) \times p_{emb}).
@@ -2939,24 +2941,22 @@ $$
 
 The same initial `[CLS]` token values are prepended to each row. During attention, these tokens provide designated positions that can collect information from the feature tokens, reducing a variable-length feature sequence to a fixed number of row-summary vectors. They are similar in spirit to the inducing vectors in the previous block, but their role is different: inducing vectors summarize a feature distribution across rows, while `[CLS]` tokens summarize features within a single row.  
 
-On its own, attention treats a row's feature tokens as an unordered set: permute the feature tokens and the corresponding outputs permute with them, while the `[CLS]` summaries have no direct way to know which position a feature occupied. To give each feature token a position within the estimator's current feature order, the attention in this module applies rotary positional embeddings, called RoPE [@su2024roformer]. RoPE rotates query and key vectors using position-dependent angles, so attention scores can depend on relative token positions. This matters because the model has no per-feature parameters. The same pretrained weights process every feature of every dataset, so position in the current feature order is the only "address" available for telling otherwise similar feature tokens apart. RoPE adds no learned parameters and can be evaluated for variable sequence lengths. 
+On its own, attention treats a row's feature tokens as an unordered set: permute the feature tokens and the corresponding outputs permute with them, while the `[CLS]` summaries have no direct way to know which position a feature occupied. To give each feature token a position within the estimator's current feature order, the attention in this module applies rotary positional embeddings, called RoPE [@su2024roformer]. RoPE rotates query and key vectors using position-dependent angles, so attention scores can depend on relative token positions. This matters because the model has no per-feature parameters. The same pretrained weights process every feature of every dataset, so position in the current feature order is the only "address" available for telling otherwise similar feature tokens apart. The `[CLS]` tokens occupy the first $k$ positions of the same sequence, so a summary can also depend on where a feature token sits relative to it. The order of the features is random, but relative positions are still informative: because of the grouping in @sec-cls-pfn-feature-grouping, tokens that are close to one another share some of their features. RoPE adds no learned parameters and can be evaluated for variable sequence lengths. 
 
-The primary operation in this module is a sequence of three column attention blocks. The first two are identical and very similar to previous discussions. The third is a bit different. 
+The primary operation in this module is a sequence of three column attention blocks. They have the same structure but separate parameters, and are very similar to previous discussions. Each block has a straightforward set of steps: 
 
-The two traditional attention blocks have a straightforward set of steps: 
-
-1. Normalize the augmented data (RMSNorm, in this case)
-2. Column-based self-attention using 8 heads of dimension 16 (as before)
-3. Add a residual connection to the augmented data (pre-normalization)
-4. RMSNorm
+1. Normalize the augmented data (RMSNorm, in this case).
+2. Column-based self-attention with RoPE, using 8 heads of dimension 16 (as before).
+3. Add a residual connection to the augmented data (pre-normalization).
+4. RMSNorm.
 5. A standard MLP architecture with a layer containing 256 units and GELU activation. 
 6. Another residual connection to the data produced by Step 3. 
 
-The final block uses **columnar cross-attention**, in which the queries are the 4 `[CLS]` token positions of the sequence as it stands after the two self-attention blocks. By this point, the `[CLS]` tokens have already absorbed information from the features, so these are updated vectors rather than the original learned $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are the entire processed sequence (all $k + p$ token positions).
+Unlike the first stage of the previous module, there is no query multiplier before the softmax.
 
-This final block is not bare attention; it has the same internal structure as the previous two. The cross-attention output is added to the `[CLS]` tokens through a residual connection, followed by the usual MLP sub-layer: RMSNorm, an MLP with one hidden layer of 256 units (128 to 256 to 128) with GELU activation, and a second residual connection. After this, one final RMSNorm is applied to the reduced set of $k$ vectors.
+The third block takes a shortcut. Only the $k = 4$ `[CLS]` positions are needed after this module, so the last block computes its results for those positions alone. The queries are the four `[CLS]` vectors as they stand after the first two blocks. By this point, they have already absorbed information from the features, so they are no longer the original learned $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are still the entire processed sequence (all $k + p$ token positions). The results are the same as running the block on the whole sequence and discarding the feature tokens. After this, one final RMSNorm is applied to the reduced set of $k$ vectors.
 
-Prior to this point, the number of tokens per row has been specific to the data set. After cross-attention, we have a smaller standard dimension. Now each row has $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. 
+Prior to this point, the number of tokens per row has been specific to the dataset. After the last block, every row has the same dimension: $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. The choice of $k$ therefore sets the width of the rest of the network, since 512 is the dimension used by all of the ICL blocks. 
 
 #### In-Context Learning Blocks {#sec-cls-pfn-icl}
 
