@@ -2758,124 +2758,47 @@ Recall that the training rows' embeddings include their class vectors. The summa
 
 The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. The real process operates on 128-dimensional embeddings that include the class information. The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't have perfect fidelity to the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process.
 
-@fig-cross-attention shows a simplified low-dimensional example. The left panel shows the training set from @fig-nnet-ex as blue dots, along with 16 inducing points^[We chose these inducing points to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.] in red and a single unknown sample point in black. Here, the two axes stand in for two of the embedding dimensions of a single feature's cells; they are not two different features. These computations are simplified by omitting the initial embedding process, setting the attention matrices to the identity matrix (such as $\boldsymbol{W}_{q} = \boldsymbol{I}$, etc.), and omitting a few ancillary steps.
+@fig-cross-attention-1 shows a simplified low-dimensional example with two classes. The left panel shows a small training set (solid points) with two classes and two distributions resembling interleaved crescents. The axes represent two embeddings. The empty circles are nine inducing points^[We chose these inducing points to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.]. The patterns indicate that the inducing points know nothing about any training set; several sit in regions with no training rows at all. In this example, we simplify the computations by using a very small embedding size, setting the attention matrices to the identity matrix (e.g., $\boldsymbol{W}_{q} = \boldsymbol{I}$), and omitting a few ancillary steps.
 
 ```{r}
-#| label: cross-attention
-#| include: false
+#| label: fig-cross-attention-1
+#| echo: false
+#| out-width: 90%
+#| fig-width: 9
+#| fig-height: 3
+#| fig-cap: A hypothetical example of Stage 1 of cross-attention for a two two class training set.
 
-point_types <- c("Training", "Inducing", "Unknown")
-type_cols <- c("#088BBEFF", "#FF3F38FF", "#252525")
+load("../RData/feature_distribution_embedder.RData")
 
-embd_train <-
-  dat_2d_train |>
-  select(-class) |>
-  scale() |>
-  as_tibble() |>
-  mutate(type = factor("Training", levels = point_types))
-embd_test <-
-  tibble(A = 1, B = 0) |>
-  mutate(type = factor("Unknown", point_types))
+stage_1_orig <- 
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
+  ggplot(aes(A, B)) + 
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) + 
+  coord_equal() + 
+  theme_bw() + 
+  labs(x = expression(E[1]), y= expression(E[2])) +
+  scale_color_manual(values = c("#088BBEFF", "#FF3F38FF"))
 
-seq_4 <- seq(-3, 3, length.out = 4)
-prototypes <-
-  crossing(A = seq_4, B = seq_4) |>
-  scale() |>
-  as_tibble() |>
-  mutate(type = factor("Inducing", levels = point_types))
-
-num_ind <- nrow(prototypes)
-
-# ------------------------------------------------------------------------------
-# cross attention calcs
-
-# convert to matrices
-p_mat <- prototypes |> select(1:2) |> as.matrix()
-tr_mat <- embd_train |> select(1:2) |> as.matrix()
-te_mat <- embd_test |> select(1:2) |> as.matrix()
-# tr_mat is already standardized; the unknown row is not used for any statistics
-x_all <- rbind(tr_mat, te_mat)
-
-softmax <- function(x) exp(x - max(x)) / sum(exp(x - max(x)))
-scale_term <- sqrt(2) # sqrt(p_emb), with p_emb = 2
-# queries = the num_ind inducing points; keys/values = the n training rows
-S1 <- (p_mat %*% t(tr_mat)) / scale_term # scores  (num_ind x 1000)
-attn_wts_1 <- t(apply(S1, 1, softmax)) # weights (num_ind x 1000), rows sum to 1
-Hd <- p_mat + (attn_wts_1 %*% tr_mat) # panel   (num_ind x 2)
-
-summary_mat <- Hd
-colnames(summary_mat) <- LETTERS[1:2]
-summary_df <- as_tibble(summary_mat)
-
-
-# ------------------------------------------------------------------------------
-# step 2
-
-# queries = all n+1 rows; keys/values = the num_ind summaries in the panel
-S2 <- (x_all %*% t(Hd)) / scale_term # scores  (1001 x num_ind)
-A2 <- t(apply(S2, 1, softmax)) # weights (1001 x num_ind), rows sum to 1
-O <- A2 %*% Hd # attention output (1001 x 2)
-out <- x_all + O # residual add
-
-test_wts <-
-  tibble(weight = A2[nrow(x_all), ], point = 1:num_ind) |>
-  bind_cols(
-    summary_mat |> as_tibble()
-  ) |>
-  arrange(desc(weight)) |>
-  mutate(type = factor("Inducing", levels = point_types))
-
-test_val <- out
-colnames(test_val) <- LETTERS[1:2]
-test_val <-
-  as_tibble(test_val) |>
-  slice_tail(n = 1)
-
-test_tmp <- bind_cols(
-  embd_test |> select(A, B),
-  test_val |> set_names(c("A_sum", "B_sum"))
-) |>
-  mutate(type = factor("Unknown", levels = point_types))
-
-# ------------------------------------------------------------------------------
-
-crs_att_x <- extendrange(c(prototypes$A, test_wts$A))
-crs_att_y <- extendrange(c(prototypes$B, test_wts$B))
-
-p_0 <-
-  embd_train |>
+stage_1_proto <- 
+  fde_train |>
   ggplot(aes(A, B)) +
-  geom_point(aes(pch = type, col = type), alpha = 0.15, cex = 1) +
-  geom_point(
-    aes(pch = type, col = type),
-    data = prototypes,
-    cex = 2.5,
-    alpha = 3 / 4
-  ) +
-  geom_point(aes(pch = type, col = type), data = embd_test, cex = 3) +
-  coord_fixed(ratio = 1.0) +
-  labs(color = NULL, pch = NULL, title = "Data") +
-  lims(x = crs_att_x, y = crs_att_y) +
-  scale_color_manual(values = type_cols) +
-  scale_shape_manual(values = c(16, 16, 15)) +
-  theme_bw() +
-  theme(legend.position = "top")
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0))  + 
+  coord_equal() + 
+  theme_bw() + 
+  labs(x = expression(E[1]), y= expression(E[2]))
 
-p_1 <-
-  p_0 +
-  labs(color = NULL, pch = NULL, title = "Stage 1")
-
-for (i in 1:num_ind) {
+for (i in 1:nrow(fde_prototypes)) {
   dat_tmp <- bind_cols(
-    prototypes |> slice(i),
-    summary_df |> slice(i) |> set_names(c("A_sum", "B_sum"))
-  ) |>
-    mutate(type = factor("Inducing", levels = point_types))
-  p_1 <-
-    p_1 +
+    fde_inducing |> slice(i),
+    fde_prototypes |> slice(i) |> select(A_old = A, B_old = B)
+  ) 
+  stage_1_proto <-
+    stage_1_proto +
     geom_segment(
       data = dat_tmp,
-      aes(xend = A_sum, yend = B_sum, col = type),
+      aes(xend = A_old, yend = B_old),
       linewidth = 1 / 2,
       alpha = 1 / 2,
       arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
@@ -2883,66 +2806,89 @@ for (i in 1:num_ind) {
     )
 }
 
-p_2 <-
-  embd_train |>
-  ggplot(aes(A, B)) +
-  geom_point(
-    aes(pch = type, col = type),
-    alpha = 0.2,
-    cex = 1,
-    show.legend = FALSE
-  ) +
-  geom_point(
-    data = embd_test,
-    pch = 15,
-    cex = 3,
-    show.legend = FALSE,
-    col = type_cols[3]
-  ) +
-  geom_point(
-    data = test_wts,
-    aes(A, B, size = weight),
-    alpha = 2 / 3,
-    col = type_cols[2],
-    show.legend = FALSE
-  ) +
-  geom_segment(
-    data = test_tmp,
-    aes(xend = A_sum, yend = B_sum),
-    linewidth = 1 / 2,
-    arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
-    show.legend = FALSE,
-    col = type_cols[3]
-  ) +
-  scale_color_manual(values = type_cols) +
-  scale_shape_manual(values = c(16, 16, 15)) +
-  coord_fixed(ratio = 1.0) +
-  theme_bw() +
-  lims(x = crs_att_x, y = crs_att_y) +
-  labs(color = NULL, pch = NULL, title = "Stage 2")
+(
+  stage_1_orig + 
+    geom_point(data = fde_inducing, pch = 1, cex = 3) 
+) + 
+  (
+    stage_1_proto + 
+      geom_point(data = fde_inducing, pch = 1, cex = 3)
+  ) + 
+  (
+    stage_1_orig + 
+      geom_point(data = fde_prototypes, pch = 1, cex = 3) 
+  )
 ```
 
-```{r}
-#| label: fig-cross-attention
-#| echo: false
-#| out-width: 100%
-#| fig-width: 10
-#| fig-height: 3.5
-#| fig-cap: A simplified illustration of cross-attention. The data are scaled versions of the values in @fig-nnet-ex.
-#| fig-alt: "Three scatter plots of two standardized predictors, A and B, with a faint cloud of positively correlated training points in each. The left panel, labeled Data, adds a regular four-by-four grid of inducing points near the center of the cloud and a single square unknown point to the right of center. The middle panel, labeled Stage 1, adds an arrow from each inducing point to its attended location; the arrows fan outward so that the grid is stretched along the main diagonal of the training data. The right panel, labeled Stage 2, shows the attended inducing points with sizes proportional to the attention weights of the unknown point, with the largest in the upper right, and an arrow moving the unknown point up and to the right."
-
-p_0 +
-  p_1 +
-  p_2 +
-  plot_layout(guides = "collect") &
-  theme(legend.position = "bottom")
-```
-
-The middle panel shows Stage 1, where cross-attention uses the training-set points to shift the 16 inducing points to $\boldsymbol{H}_{prot}$. The result is that the points emulate the correlation structure of the original data, albeit with larger variances. The inducing values occupy a space larger than the bulk of the training data.
+The middle panel shows Stage 1, where cross-attention uses the training-set points to shift the 9 inducing points to $\boldsymbol{H}_{prot}$. The right panel shows that the inducing points are projected to be consistent with the training-set distribution(s).
 
 Stage 2 starts from these shifted points. It uses all data (train and unknown) as queries, with $\boldsymbol{H}_{prot}$ as keys and values. The resulting attended values are also combined with their original values via a residual connection. 
 
-The right panel shows that the single unknown sample was shifted toward the upper-right of the distribution. The variable-sized red points indicate the attended inducing vectors, and their sizes reflect the extent to which the unknown sample attended to each reference point^[Again, keep in mind that this has been an unsupervised example of how cross-attention works. The effect shown here isn't necessarily indicative of how cross-attention functions in the wild.]. Note that the largest weights go to the reference points that are far out in the sample's direction, not to the ones nearest to it. As discussed in @sec-cls-row-attention, raw dot products measure alignment, not proximity. While not shown, the training set becomes much wider and more elongated along its main axis.
+```{r}
+#| label: fig-cross-attention-2
+#| echo: false
+#| out-width: 95%
+#| fig-width: 9.2
+#| fig-height: 3
+#| fig-cap: A hypothetical example of Stage 2 of cross-attention for two example points.
+
+stage_2_orig <- 
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
+  ggplot(aes(A, B)) + 
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
+  geom_point(data = fde_followed, pch = 0, cex = 4.5) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
+  coord_equal() + 
+  theme_bw() + 
+  labs(x = expression(E[1]), y= expression(E[2]))
+
+stage_2_1 <- 
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
+  ggplot(aes(A, B)) + 
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
+  geom_point(data = fde_stage_2_weights |> filter(type == "Training"), aes(size = weight), alpha = 3 / 4, show.legend = FALSE) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
+  coord_equal() + 
+  theme_bw() + 
+  labs(x = expression(E[1]), y= expression(E[2])) + 
+  scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
+  geom_point(data = fde_followed |> filter(type == "Training"), pch = 0, cex = 4.5) +
+  geom_segment(
+    data = fde_followed |> filter(type == "Training"),
+    aes(xend = A_new, yend = B_new),
+    linewidth = 1 / 2,
+    alpha = 1 / 2,
+    arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+    show.legend = FALSE
+  )
+
+stage_2_2 <- 
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
+  ggplot(aes(A, B)) + 
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
+  geom_point(data = fde_stage_2_weights |> filter(type == "Unknown"), aes(size = weight), alpha = 3 / 4) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
+  coord_equal() + 
+  theme_bw() + 
+  labs(x = expression(E[1]), y= expression(E[2]))+ 
+  scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
+  geom_point(data = fde_followed |> filter(type == "Unknown"), pch = 0, cex = 4.5) +
+  geom_segment(
+    data = fde_followed |> filter(type == "Unknown"),
+    aes(xend = A_new, yend = B_new),
+    linewidth = 1 / 2,
+    alpha = 1 / 2,
+    arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+    show.legend = FALSE
+  )
+
+stage_2_orig + stage_2_1 + stage_2_2
+```
+
+@fig-cross-attention-2 shows Stage 2. The left panel again shows the training set along with two points in empty squares. These points show how cross-attention can move data points toward the training set. The empty square on the left is a training point, while the one on the right represents a new, unknown sample. The middle panel focuses on the training set point; its projection is very close to the original since it is already consistent with itself. The solid black points are the inducing points, and their size indicates how much weight they exert on the point. Here, the inducing points near the training point in question have relatively high weights. On the right, the same process is applied to the unknown sample, whose value is far from the training set. Only two nearby inducing points have high weight and pull the unknown to be just on the outskirts of the training set. 
 
 The literature often describes operations like these as "distribution-aware." Beyond the anthropomorphizing, this term doesn't really describe what is occurring. The inducing vectors in $\boldsymbol{\Theta}$ are learned during pretraining and are the same for every dataset and every feature. The answers to the questions that they pose, $\boldsymbol{H}_{prot}$, are specific to the feature and act as its prototypes: "stand-ins" that give a fixed-size summary of how the training rows are distributed.
 
