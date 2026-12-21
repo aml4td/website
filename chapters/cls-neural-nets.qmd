@@ -2960,36 +2960,39 @@ Prior to this point, the number of tokens per row has been specific to the datas
 
 #### In-Context Learning Blocks {#sec-cls-pfn-icl}
 
-This block is the core of how this foundational model operates. Its process is very similar to past blocks, but the scale changes dramatically. It will apply _24 cross-attention blocks in sequence_. These attention blocks will use:
+This module is the core of how this foundational model operates. Its operations are very similar to those we have already seen, but the scale changes dramatically: there are _24 attention blocks in sequence_, each working with 512-dimensional row vectors, and together they hold about 97% of the model's parameters. These blocks use row attention where:
 
-- The combined training and unknown data as queries
-- The training rows serve as keys and values. 
+- The combined training and unknown rows are the queries.
+- The training rows serve as keys and values.
 
-This identifies the training rows that the unknown rows most resemble and reweights them accordingly. 
+Each block forms queries from every row and keys/values from the training rows. The attention weights indicate which training rows are most relevant to each query row, and the block adds back a learned projection of the attended training-row values.
 
-Before the first ICL block is applied, the target information is injected a second time. Recall from Section @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 81,920 target-encoder parameters counted earlier). The unknown rows again receive nothing.
+This applies to the training rows as well as the unknown rows. In each block, the training rows attend to one another, so their representations are refined from block to block. The unknown rows follow along, attending to the current state of the training rows. As in @sec-cls-pfn-distribution, unknown rows never influence the training rows or one another, so the result for an unknown row does not depend on which other rows are being predicted.
 
-These label terms are what make the attention steps below informative. The unknown rows never carry target information themselves. Instead, when an unknown row attends to the training rows it most resembles, the content it retrieves includes those rows' label terms. The label information flows from the training rows to the unknown rows through the attention weights.
+Before the first ICL block is applied, the target information is injected a second time. Recall from @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since passed through the feature-distribution embedder and been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 81,920 target-encoder parameters counted earlier). The unknown rows again receive nothing.
 
-The details of this cross-attention process most resemble the one shown in @sec-cls-pfn-distribution: 
+These label terms are what make the attention steps below informative. The unknown rows never receive a label term of their own. Instead, when an unknown row attends to the training rows it most resembles, the content it retrieves includes those rows' label terms. The label information flows from the training rows to the unknown rows through the attention weights. The ICL label embeddings are added only once, before the first block. After that, the signal is preserved and transformed through the residual, attention, and MLP sublayers across the 24-block stack.
 
-1. RMSNorm is used for normalization of the 512 scalars.
-2. Row-wise cross-attention, with all rows as queries and the training rows as keys and values.
-3. Compute the query multiplier.
-4. Row-wise softmax to generate the attention weights.
-5. Compute the attended values.
-6. Use pretrained weights in a linear operation.
+The details of each block most resemble Stage 1 in @sec-cls-pfn-distribution:
+
+1. Normalize the 512 values in each row with RMSNorm.
+2. Project all rows to queries and the training rows to keys and values.
+3. Multiply the queries by the query multiplier.
+4. Apply a row-wise softmax to generate the attention weights.
+5. Compute the attended values for each head.
+6. Concatenate the heads and apply a linear projection.
 7. Add a residual connection from the pre-normalized values.
 8. Apply RMSNorm to the result.
 9. Apply an MLP with one hidden layer of 1,024 units and GELU activation.
 10. Add a second residual connection from the values produced in step 7.
 
-Since we previously reduced the embedding dimension to a static value of 512, each of the 8 attention heads has a dimension of 64.
-As before, the outputs of these 8 heads are concatenated before step 5 is applied. 
+The query multiplier returns because the softmax is once again computed over the $n_{tr}$ training rows. Unlike the feature-distribution embedder, there are no inducing points here: each block computes attention weights between every row and every training row, which is the main source of the computational cost of these models.
 
-After 24 iterations of cross-attention, RMSNorm is applied to the results. 
+With a row dimension of 512 and 8 attention heads, each head has a dimension of 64^[In the pretrained model, training rows use all 8 KV heads in the usual way. Unknown rows still use 8 query heads, but those queries attend to a single shared KV head from the training rows. This multi-query-attention path is what reduces the train-set information that must be cached for later predictions.].
 
-The output of this ICL block is the arrays of training and unknown values. These are sent to the next block to produce the class probabilities for our unknown samples. 
+After the 24 blocks, RMSNorm is applied to the results.
+
+The output of this module is the pair of arrays for the training rows ($n_{tr} \times 512$) and the unknown rows ($n_{unk} \times 512$). These are sent to the next module to produce the class probabilities for our unknown samples.
 
 #### Output Head {#sec-cls-pfn-output}
 
@@ -3017,7 +3020,7 @@ where $\epsilon = 10^{-5}$ is used to avoid $log(0)$. These values are divided b
 
 ### In Context Learning Rate {#sec-cls-icl-rate}
 
-The most important part of the architecture is the ICL block. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide to the model for it to learn the correct context? Foundational models can be very computationally expensive, even during prediction, and it makes sense to understand how performance changes as more of our project's training data is used to "prime the pump." 
+The most important part of the architecture is the ICL module. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide to the model for it to learn the correct context? Foundational models can be very computationally expensive, even during prediction, and it makes sense to understand how performance changes as more of our project's training data is used to "prime the pump." 
 
 To better understand, the forestation training set was sampled in various sizes, and these data were used to initialize the model. To measure performance, out-of-sample predictions were generated^[Unfortunately, using the test set.], and the Brier score and the area under the ROC curve were computed. This was repeated 25 times, and the random numbers used to sample the training set were standardized so that both implementations used the same data in each replicate. 
 
