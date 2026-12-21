@@ -3019,6 +3019,8 @@ $$
 
 where $\epsilon = 10^{-5}$ is used to avoid $\log(0)$. We divide these retained scores by a temperature (0.9 for this model) and apply a final softmax over the retained class columns to produce the final class probability estimates. 
 
+Now that we've described the model's inner workings, let's consider a few practical aspects: the rate at which ICL becomes effective, TabPFN's robustness to non-informative predictors, and how ensembling works. 
+
 ### In Context Learning Rate {#sec-cls-icl-rate}
 
 The ICL module is the most important part of the architecture. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide for the model to learn the correct context? Foundational models can be computationally expensive, even during prediction, so it makes sense to understand how performance changes as we use more of our project's training data to "prime the pump." 
@@ -3142,9 +3144,7 @@ Recall that, for simpler MLP models, @sec-nnet-preprocessing emphasized the need
 
 Interestingly, two other neural network models are shown in @fig-irrelevant-predictors: TabNet and TabPFN. TabNet [@arik2021tabnet] is a tabular deep learning model that "uses sequential attention to choose which features to reason from at each decision step." This happens separately for each row in the data. Generally speaking, "feature selection" refers to removing _original predictors_ from a model to make it more parsimonious and improve performance by eliminating extraneous predictors. TabNet's procedure is more akin to _embedding selection_, since it occurs midway through the network and cannot make the prediction process functionally independent of the original predictors. We can see from @fig-irrelevant-predictors that TabNet also suffers when noise columns are added to the training data. 
 
-TabPFN (versions 2.5 and 3.0), however, is not compromised in the same way. The reason is somewhat unclear since none of the traditional mechanisms for supervised feature selection are incorporated into the model. We can postulate a few reasons why this might be the case. 
-
-One idea is that the algorithm used to generate the simulated training data biases the final model towards a sparser feature set. In @hollmann2025accurate, they note that 
+TabPFN (versions 2.5 and 3.0), however, is not compromised in the same way. While one factor seems to drive this robustness to irrelevant predictors, there are several aspects of the model that contribute. One idea is that the algorithm used to generate the simulated training data biases the final model towards a sparser feature set. In @hollmann2025accurate, they note that 
 
 > "Disjoint subgraphs lead to features that are marginally
 > independent of the target if they are not connected to the target node, reflecting real-world scenarios with uninformative predictors."
@@ -3154,6 +3154,33 @@ They also show evidence of version 2's resistance to irrelevant columns.
 With a very large corpus of simulated data sets used to train the model, it is possible that adding a percentage of noisy (or barely supervised) features has imparted some degree of immunity to the model. 
 
 While not shown in @fig-irrelevant-predictors, TabICL also has resistance to uninformative predictors. Since this is an open-source model, we have more definitive information regarding how it was trained. The prior for the model's supervised structure assigns 70% probability to an MLP-type equation and 30% to a tree-based structure. It also induces uninformative predictors by initializing weights to zero in blocks, thereby eliminating the effects of one or more predictors. 
+
+However, a significant amount of this robustness is related to the idea of _rotational invariance_. As we saw with PCA in @fig-pca-rotation, a rotation can occur when our data matrix $X$ is multiplied by some orthogonal matrix $Q$. That product results in a rotation of the original data. Rotational invariance is a property of a model when it produces the same predictions with the rotated data as with the original data. K-nearest neighbors is a good example. Using a distance metric, we find the same set of neighbors in both the original and rotated spaces. It also implies that the model prefers no specific _direction_ in the data since it has no fixed axes. 
+
+As a counter-example, most tree-based models make splits of the data one predictor at a time. This means the actual axis of rotation really matters, and this class of models is not rotationally invariant.
+
+@ng2004 studied this property for penalized logistic regression and found that the L<sub>2</sub> penalty resulted in invariance, but the L<sub>1</sub> version did not. They also noted other algorithms that are rotationally invariant: most SVM kernels, ordinary logistic regression, and multilayer neural networks. In their research, they showed that this property can drive the robustness to irrelevant predictors: 
+
+> [...] rotationally invariant algorithms are unlikely to be effective feature selection algorithms, particularly in settings where only a small subset of the features are relevant, and the dimension of the input $p$ is significantly larger than the training set size $n_{tr}$.
+
+(Notation was made to be consistent with our work)
+
+This is highly consistent with our simulation study in @sec-feature-selection. @grinsztajn2022 make a similar argument: 
+
+> neural networks struggle to learn irregular patterns of the target function, and their rotation invariance hurts their performance, in particular when handling the numerous uninformative features present in tabular data.
+
+More recently, @hu2026 discusses TabPFN's resistance to non-informative predictors. The model is _not_ rotation invariant for several reasons: 
+
+- Any preprocessing conducted on the data prior to passing it to the model might not produce the same results as it would if a rotated version was used. 
+- The cell embedding/feature grouping enforces at least one shared linear embedding of the grouped columns.
+- The attention mechanisms are either per-column attention across rows or the converse. 
+
+Some of these same steps make TabPFN sensitive to the _order of the original columns_ so rotational changes will affect the model. 
+
+@hu2026 also provides a set of robustness experiments related to random and/or correlated predictor columns. 
+
+
+
 
 ### Ensembling {#sec-cls-pfn-ensembles}
 
