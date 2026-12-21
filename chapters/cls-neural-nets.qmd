@@ -3146,20 +3146,19 @@ Interestingly, two other neural network models are shown in @fig-irrelevant-pred
 
 TabPFN (versions 2.5 and 3.0), however, is not compromised in the same way. While one factor seems to drive this robustness to irrelevant predictors, there are several aspects of the model that contribute. One idea is that the algorithm used to generate the simulated training data biases the final model towards a sparser feature set. In @hollmann2025accurate, they note that 
 
-> "Disjoint subgraphs lead to features that are marginally
-> independent of the target if they are not connected to the target node, reflecting real-world scenarios with uninformative predictors."
+> "Disjoint subgraphs lead to features that are marginally independent of the target if they are not connected to the target node, reflecting real-world scenarios with uninformative predictors."
 
-They also show evidence of version 2's resistance to irrelevant columns. 
+They also show evidence of version 2's resistance to irrelevant columns. This is also consistent with the evolution from TabPFN v1 to later versions: the original row-token architecture mixed the predictors early and was less resistant to uninformative columns, while versions 2.5 and 3 preserve feature/cell structure before the final row-level ICL stage [@hollmann2022tabpfn].
 
 With a very large corpus of simulated data sets used to train the model, it is possible that adding a percentage of noisy (or barely supervised) features has imparted some degree of immunity to the model. 
 
-While not shown in @fig-irrelevant-predictors, TabICL also has resistance to uninformative predictors. Since this is an open-source model, we have more definitive information regarding how it was trained. The prior for the model's supervised structure assigns 70% probability to an MLP-type equation and 30% to a tree-based structure. It also induces uninformative predictors by initializing weights to zero in blocks, thereby eliminating the effects of one or more predictors. 
+While not shown in @fig-irrelevant-predictors, TabICL also has resistance to uninformative predictors. Since this is an open-source model, we have more definitive information regarding how it was trained. The prior for the model's supervised structure assigns 70% probability to an MLP-based SCM and 30% to a tree-based SCM [@qu2025tabicl]. It also induces uninformative predictors by initializing weights to zero in blocks, thereby eliminating the effects of one or more predictors.
 
-However, a significant amount of this robustness is related to the idea of _rotational invariance_. As we saw with PCA in @fig-pca-rotation, a rotation can occur when our data matrix $X$ is multiplied by some orthogonal matrix $Q$. That product results in a rotation of the original data. Rotational invariance is a property of a model when it produces the same predictions with the rotated data as with the original data. K-nearest neighbors is a good example. Using a distance metric, we find the same set of neighbors in both the original and rotated spaces. It also implies that the model prefers no specific _direction_ in the data since it has no fixed axes. 
+A useful way to understand the contrast is through _rotational invariance_. As we saw with PCA in @fig-pca-rotation, a rotation can occur when our data matrix $X$ is multiplied by some orthogonal matrix $Q$. That product results in a rotation of the original data. Rotational invariance is a property of a model when it produces the same predictions with the rotated data as with the original data. K-nearest neighbors (via Euclidean distance) is a good example. Using a distance metric, we find the same set of neighbors in both the original and rotated spaces. It also implies that the model prefers no specific _direction_ in the data since it has no fixed axes.
 
-As a counter-example, most tree-based models make splits of the data one predictor at a time. This means the actual axis of rotation really matters, and this class of models is not rotationally invariant.
+That property becomes a disadvantage when irrelevant information is confined to specific columns. Saying "these predictors are noise" is an axis-aligned statement, and a rotationally invariant method has no privileged axes to select or ignore. As a counter-example, most tree-based models make splits of the data one predictor at a time. This means the actual axis of rotation matters, and this class of models is not rotationally invariant (and also resistant to extra predictors).
 
-@ng2004 studied this property for penalized logistic regression and found that the L<sub>2</sub> penalty resulted in invariance, but the L<sub>1</sub> version did not. They also noted other algorithms that are rotationally invariant: most SVM kernels, ordinary logistic regression, and multilayer neural networks. In their research, they showed that this property can drive the robustness to irrelevant predictors: 
+@ng2004 studied this property for penalized logistic regression and found that the L<sub>2</sub> penalty resulted in invariance, but the L<sub>1</sub> version did not. He also noted other algorithms that are rotationally invariant: most SVM kernels, ordinary logistic regression, and multilayer neural networks. In their research, they showed why rotational invariance works against feature selection:
 
 > [...] rotationally invariant algorithms are unlikely to be effective feature selection algorithms, particularly in settings where only a small subset of the features are relevant, and the dimension of the input $p$ is significantly larger than the training set size $n_{tr}$.
 
@@ -3169,18 +3168,15 @@ This is highly consistent with our simulation study in @sec-feature-selection. @
 
 > neural networks struggle to learn irregular patterns of the target function, and their rotation invariance hurts their performance, in particular when handling the numerous uninformative features present in tabular data.
 
-More recently, @hu2026 discusses TabPFN's resistance to non-informative predictors. The model is _not_ rotation invariant for several reasons: 
+TabPFN is _not_ rotation invariant for several reasons: 
 
-- Any preprocessing conducted on the data prior to passing it to the model might not produce the same results as it would if a rotated version was used. 
-- The cell embedding/feature grouping enforces at least one shared linear embedding of the grouped columns.
-- The attention mechanisms are either per-column attention across rows or the converse. 
+- Preprocessing is fit and applied feature by feature, so a rotated data matrix will not generally receive the same transformation as the original matrix.
+- Feature grouping creates ordered, circular-shifted groups of columns, and the cell embedding applies a shared linear projection to those grouped scalar values and missingness indicators.
+- The pre-ICL attention stages keep explicit feature positions: the feature-distribution embedder works within each grouped feature position across rows, and the column aggregator mixes feature tokens within a row before collapsing them to row summaries.
 
-Some of these same steps make TabPFN sensitive to the _order of the original columns_ so rotational changes will affect the model. 
+These mechanisms also make the model sensitive to the current feature order; changing the column order changes the feature groups and positional relationships seen by the network. A rotation is a different, stronger transformation: it mixes signal and noise across all columns, removing the axis-aligned irrelevance that TabPFN can exploit. Non-invariance is necessary for robustness, but not sufficient. For example, TabNet is not rotationally invariant and was still harmed.
 
-@hu2026 also provides a set of robustness experiments related to random and/or correlated predictor columns. 
-
-
-
+More recently, @hu2026 discusses TabPFN's resistance to non-informative predictors and also provides a set of robustness experiments related to random and/or correlated predictor columns. 
 
 ### Ensembling {#sec-cls-pfn-ensembles}
 
