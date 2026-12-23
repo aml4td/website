@@ -3242,4 +3242,111 @@ tabpfn_ens_res |>
 
 Ensembles thrive on propagating model variation via prediction replicates. This figure indicates that the multiple TabPFN estimates do not significantly increase prediction diversity as more estimators are added. Therefore, adding multiple estimators may not help much, at least for this data set. We'll also see in @sec-cls-pfn-forestation that there is a weak signal in a very low-noise setting when adding estimators for both TabPFN and TabICL. There is a very small, measurable improvement, much smaller than we see when ensembling high-variance models (e.g., trees).  However, this may not be the case for other data sets with more class levels and additional qualitative predictors. 
 
+### Application to the Forstation Data {#sec-cls-pfn-forestation}
+
+Both TabPFN and TabICL were used to predict the probability of forestation. Each was tuned over the number of estimators. @fig-foundational-cls-tune shows that TabPFN performs better; it has a slight edge over TabICL, given the tight variation in the results. As we'll see in the next section, they are practically equivalent. These results are also the best seen so far. 
+
+```{r}
+#| label: tab-pfn-load
+
+results_load("forested_tabpfn_res")
+results_load("forested_tabicl_res")
+
+pfn_brier <-
+  bind_rows(
+    collect_metrics(forested_tabpfn_res) |>
+      filter(.metric == "brier_class") |>
+      select(mean, num_estimators) |>
+      mutate(Model = "TabPFN"),
+    collect_metrics(forested_tabicl_res) |>
+      filter(.metric == "brier_class") |>
+      select(mean, num_estimators) |>
+      mutate(Model = "TabICL")
+  )
+
+pfn_brier <-
+  full_join(
+    pfn_brier,
+    pfn_brier |>
+      filter(num_estimators == 1) |>
+      select(baseline = mean, Model),
+    by = "Model"
+  ) |>
+  mutate(
+    pct_imp = (baseline - mean) / baseline * 100,
+    pct_imp = round(pct_imp, 1)
+  )
+
+multi_imp <-
+  pfn_brier |>
+  slice_max(pct_imp, n = 1, by = c(Model), with_ties = FALSE)
+```
+
+```{r}
+#| label: fig-foundational-cls-tune
+#| echo: false
+#| warning: false
+#| message: false
+#| out-width: 70%
+#| fig-width: 7
+#| fig-height: 4.25
+#| fig-cap: TabPFN and TabICL tuning results for the forestation data.
+
+pfn_brier |>
+  ggplot(aes(x = num_estimators, y = mean, col = Model)) +
+  geom_point() +
+  geom_smooth(se = FALSE, method = "gam", formula = y ~ s(x, bs = "cs")) +
+  labs(x = "# Estimators", y = "Brier Score", color = NULL) +
+  scale_color_manual(values = c("#D84D16FF", "#132157FF")) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+Also, there is a trend in the number of estimators. TabICL shows limited improvement after two estimators, and its best configuration results in a `r multi_imp$pct_imp[multi_imp$Model == "TabICL"]`% improvement over a single estimator. TabPFN shows a greater difference but also demonstrates that adding more estimators does not monotonically improve the situation. Its best configuration is `r multi_imp$pct_imp[multi_imp$Model == "TabPFN"]`% better than a single value. Ensembling doesn't seem to buy us much here, and that's good news; the model variance is low even when we perturb the data ordering and preprocessing methods. 
+
+Let's close the chapter by reassessing the leaderboard for our example data. 
+
+`r r_comp("cls-neural-nets.html#sec-cls-foundational")`
+
+## Comparisons to Previous Models {#sec-cls-nnet-compare}
+
+```{r}
+#| label: cls-nnet-compare
+#| include: false
+
+# Code in https://github.com/aml4td/forested_data/blob/main/R/compare-nnet.R
+results_load("forested_nnet_compare")
+nnet_best <- nnet_compare_res$model[which.min(nnet_compare_res$median)]
+nnet_best_brier <- 
+  nnet_compare_res$median[which.min(nnet_compare_res$median)] |> 
+  signif(3)
+
+knn_prob <- signif(
+  nnet_compare_res$pract_equiv[nnet_compare_res$model == "KNN"] * 100,
+  3
+)
+
+icl_prob <- signif(
+  nnet_compare_res$pract_equiv[nnet_compare_res$model == "TabICL"] * 100,
+  3
+)
+```
+
+So far, the KNN and MLP models have performed best. We'll replicate the previous Bayesian analysis to include more models: AutoInt, Saint, TabICL, and TabPFN. @fig-cls-nnet-compare shows the results. AutoInt did about the same as a basic two-layer MLP model and SAINT showed an improvement in the Brier score. TabICL and TabPFN pulled into the lead with KNN trailing behind with a probability of practical equivalence of about `r knn_prob`%. The probability of equivalence between TabPFN and TabICL was high (`r icl_prob`%), as expected. 
+
+```{r}
+#| label: fig-cls-nnet-compare
+#| echo: false
+#| warning: false
+#| out-width: 70%
+#| fig-width: 6
+#| fig-height: 3.5
+#| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming a Brier score difference of ±0.01 is practical. "
+
+p_nnet_compare
+```
+
+Practically speaking, the KNN model would have some drawbacks if we had used it as the final model. It has to store the entire training set and conduct a fairly expensive nearest-neighbors search when predicting each new point. MLP models are easier to deploy because their prediction equation is fairly simple and their deployment costs are low (especially when converted to SQL). The foundational models show better performance but also have drawbacks. First, some require a commercial license to use. Second, the model requires local files with the model weights, which require hundreds of MB of storage. Lastly, prediction greatly relies on having a GPU installed and configured.
+
+
 ## Chapter References {.unnumbered}
