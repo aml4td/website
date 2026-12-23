@@ -28,6 +28,7 @@ library(patchwork)
 library(paletteer)
 library(brulee)
 library(tidyposterior)
+library(splines)
 
 # ------------------------------------------------------------------------------
 # set options
@@ -2532,7 +2533,6 @@ Training proceeded over 2 million iterations, each with a batch size of 64 data 
 
 We'll discuss how these models can handle non-informative or very weakly informative predictors in @sec-cls-pfn-features.  
 
-
 ### Model Structure {#sec-cls-pfn-model}
 
 What is the architecture of the pretrained model? This depends on the implementation. In this section, the details follow version 3.0 of TabPFN, specifically its default classification model. The inference code and pretrained weights can be inspected, and most of the details below come from doing so^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. Much less has been published about how the model was trained. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, little is written about why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3.0, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. For a broader perspective on these models, see @bilovs2026mechanistic.
@@ -2632,28 +2632,24 @@ The next step in the network, described in @sec-cls-pfn-distribution, works on o
 @tbl-collapse-before shows a small example with four features that have each been converted to percentiles, so that all four have the same uniform distribution. The first two rows are identical except that the values of $F_1$ and $F_2$ are exchanged. Taking one feature at a time, the cell for $F_1$ in the first row and the cell for $F_2$ in the second row are indistinguishable: both hold 0.9, and both sit at the same place in the same distribution.
 
 ::: {.columns}
-
 ::::: {.column width="25%"}
 :::::
 
 ::::: {.column width="50%"}
+  | Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
+  | :-- | :---: | :---: | :---: | :---: |
+  | 1   |  0.9  |  0.1  |  0.5  |  0.3  |
+  | 2   |  0.1  |  0.9  |  0.5  |  0.3  |
+  | 3   |  0.4  |  0.7  |  0.2  |  0.8  |
+  | 4   |  0.6  |  0.3  |  0.9  |  0.1  |
+  | 5   |  0.2  |  0.8  |  0.7  |  0.6  |
+  | 6   |  0.7  |  0.4  |  0.1  |  0.5  |
 
-| Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
-|:----|:-----:|:-----:|:-----:|:-----:|
-| 1   |  0.9  |  0.1  |  0.5  |  0.3  |
-| 2   |  0.1  |  0.9  |  0.5  |  0.3  |
-| 3   |  0.4  |  0.7  |  0.2  |  0.8  |
-| 4   |  0.6  |  0.3  |  0.9  |  0.1  |
-| 5   |  0.2  |  0.8  |  0.7  |  0.6  |
-| 6   |  0.7  |  0.4  |  0.1  |  0.5  |
-
-: Six rows of four features that share the same distribution. {#tbl-collapse-before}
-
+  : Six rows of four features that share the same distribution. {#tbl-collapse-before}
 :::::
 
 ::::: {.column width="25%"}
 :::::
-
 :::
 
 @qu2026tabiclv2 call this _representation collapse_: features that should be distinct collapse into a single representation. It is not an unusual situation. The percentile transformation of @sec-cls-pfn-preprocessing produces it for every numeric predictor, and binary features with similar frequencies are another example.
@@ -2678,28 +2674,24 @@ $$
 @tbl-collapse-after shows the same rows after grouping. Before grouping, the 0.9 from $F_1$ in the first row and the 0.9 from $F_2$ in the second row were indistinguishable. Now, no cell in the first row has the same contents as any cell in the second row. For example, the groups that list these features first hold (0.9, 0.1, 0.3) and (0.9, 0.5, 0.1). Because $F_1$ and $F_2$ keep different company, the network can tell them apart even though their own values have the same distribution.
 
 ::: {.columns}
-
 ::::: {.column width="15%"}
 :::::
 
 ::::: {.column width="70%"}
+  | Row | $G_1$           | $G_2$           | $G_3$           | $G_4$           |
+  | :-- | :-------------: | :-------------: | :-------------: | :-------------: |
+  | 1   | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) | (0.9, 0.1, 0.3) |
+  | 2   | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) | (0.1, 0.9, 0.3) |
+  | 3   | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) | (0.4, 0.7, 0.8) |
+  | 4   | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) | (0.6, 0.3, 0.1) |
+  | 5   | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) | (0.2, 0.8, 0.6) |
+  | 6   | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) | (0.7, 0.4, 0.5) |
 
-| Row |      $G_1$      |      $G_2$      |      $G_3$      |      $G_4$      |
-|:----|:---------------:|:---------------:|:---------------:|:---------------:|
-| 1   | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) | (0.9, 0.1, 0.3) |
-| 2   | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) | (0.1, 0.9, 0.3) |
-| 3   | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) | (0.4, 0.7, 0.8) |
-| 4   | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) | (0.6, 0.3, 0.1) |
-| 5   | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) | (0.2, 0.8, 0.6) |
-| 6   | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) | (0.7, 0.4, 0.5) |
-
-: The rows from @tbl-collapse-before after grouping. Each position holds the values of the features one, two, and four positions after it. {#tbl-collapse-after}
-
+  : The rows from @tbl-collapse-before after grouping. Each position holds the values of the features one, two, and four positions after it. {#tbl-collapse-after}
 :::::
 
 ::::: {.column width="15%"}
 :::::
-
 :::
 
 Every feature appears in three groups. The shifts of one, two, and four positions are chosen so that, when there are seven or more features, no two of them are grouped together more than once. Each feature then has six different companions.
@@ -2771,30 +2763,30 @@ The cross-attention block has many moving parts, and we'll see its pattern appli
 
 load("../RData/feature_distribution_embedder.RData")
 
-stage_1_orig <- 
+stage_1_orig <-
   fde_train |>
-  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
-  ggplot(aes(A, B)) + 
-  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
-  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) + 
-  coord_equal() + 
-  theme_bw() + 
-  labs(x = expression(E[1]), y= expression(E[2])) +
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
   scale_color_manual(values = c("#088BBEFF", "#FF3F38FF"))
 
-stage_1_proto <- 
+stage_1_proto <-
   fde_train |>
   ggplot(aes(A, B)) +
-  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0))  + 
-  coord_equal() + 
-  theme_bw() + 
-  labs(x = expression(E[1]), y= expression(E[2]))
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2]))
 
 for (i in 1:nrow(fde_prototypes)) {
   dat_tmp <- bind_cols(
     fde_inducing |> slice(i),
     fde_prototypes |> slice(i) |> select(A_old = A, B_old = B)
-  ) 
+  )
   stage_1_proto <-
     stage_1_proto +
     geom_segment(
@@ -2807,18 +2799,12 @@ for (i in 1:nrow(fde_prototypes)) {
     )
 }
 
-(
-  stage_1_orig + 
-    geom_point(data = fde_inducing, pch = 1, cex = 3) 
-) + 
-  (
-    stage_1_proto + 
-      geom_point(data = fde_inducing, pch = 1, cex = 3)
-  ) + 
-  (
-    stage_1_orig + 
-      geom_point(data = fde_prototypes, pch = 1, cex = 3) 
-  )
+(stage_1_orig +
+  geom_point(data = fde_inducing, pch = 1, cex = 3)) +
+  (stage_1_proto +
+    geom_point(data = fde_inducing, pch = 1, cex = 3)) +
+  (stage_1_orig +
+    geom_point(data = fde_prototypes, pch = 1, cex = 3))
 ```
 
 The middle panel shows Stage 1, where cross-attention uses the training-set points to shift the 9 inducing points to $\boldsymbol{H}_{prot}$. The right panel shows that the inducing points are projected to be consistent with the training-set distribution(s).
@@ -2833,29 +2819,38 @@ Stage 2 starts from these shifted points. It uses all data (train and unknown) a
 #| fig-height: 3
 #| fig-cap: A hypothetical example of Stage 2 of cross-attention for two example points.
 
-stage_2_orig <- 
+stage_2_orig <-
   fde_train |>
-  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
-  ggplot(aes(A, B)) + 
-  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
   geom_point(data = fde_followed, pch = 0, cex = 4.5) +
-  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
-  coord_equal() + 
-  theme_bw() + 
-  labs(x = expression(E[1]), y= expression(E[2]))
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2]))
 
-stage_2_1 <- 
+stage_2_1 <-
   fde_train |>
-  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
-  ggplot(aes(A, B)) + 
-  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
-  geom_point(data = fde_stage_2_weights |> filter(type == "Training"), aes(size = weight), alpha = 3 / 4, show.legend = FALSE) +
-  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
-  coord_equal() + 
-  theme_bw() + 
-  labs(x = expression(E[1]), y= expression(E[2])) + 
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  geom_point(
+    data = fde_stage_2_weights |> filter(type == "Training"),
+    aes(size = weight),
+    alpha = 3 / 4,
+    show.legend = FALSE
+  ) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
   scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
-  geom_point(data = fde_followed |> filter(type == "Training"), pch = 0, cex = 4.5) +
+  geom_point(
+    data = fde_followed |> filter(type == "Training"),
+    pch = 0,
+    cex = 4.5
+  ) +
   geom_segment(
     data = fde_followed |> filter(type == "Training"),
     aes(xend = A_new, yend = B_new),
@@ -2865,18 +2860,26 @@ stage_2_1 <-
     show.legend = FALSE
   )
 
-stage_2_2 <- 
+stage_2_2 <-
   fde_train |>
-  mutate(class = ifelse(class_coord > 0, "1", "2")) |> 
-  ggplot(aes(A, B)) + 
-  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) + 
-  geom_point(data = fde_stage_2_weights |> filter(type == "Unknown"), aes(size = weight), alpha = 3 / 4) +
-  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) + 
-  coord_equal() + 
-  theme_bw() + 
-  labs(x = expression(E[1]), y= expression(E[2]))+ 
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  geom_point(
+    data = fde_stage_2_weights |> filter(type == "Unknown"),
+    aes(size = weight),
+    alpha = 3 / 4
+  ) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
   scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
-  geom_point(data = fde_followed |> filter(type == "Unknown"), pch = 0, cex = 4.5) +
+  geom_point(
+    data = fde_followed |> filter(type == "Unknown"),
+    pch = 0,
+    cex = 4.5
+  ) +
   geom_segment(
     data = fde_followed |> filter(type == "Unknown"),
     aes(xend = A_new, yend = B_new),
@@ -3037,7 +3040,8 @@ To better understand, the forestation training set was sampled in various sizes,
 #| fig-height: 4
 #| fig-cap: "Performance changes over 'training' set sizes. The line represents the estimated median performance value, and the shaded regions indicate the predicted 5% and 95% quantiles for the 25 replicates per sample size."
 
-library(splines)
+results_load("forested_pfn_grid")
+
 qr_brier_pfn <-
   quantreg::rq(
     .estimate ~ ns(log2(samples), df = 3),
@@ -3115,17 +3119,22 @@ bind_rows(pfn_icl_metrics, icl_icl_metrics) |>
   theme(legend.position = "top")
 ```
 
-It's also interesting to select a few out-of-sample data points to see how individual predictions vary with initialization size.  @fig-icl-predictions shows these patterns for both models with six different data points sampled at random from across the probability range. Samples 1 and 2 converge to very small probability estimates. Sample 1 is highly unstable at smaller initialization sizes, moving between very high and much lower probability estimates before dropping near zero at the largest sizes. Sample 2 follows a steadier pattern: its estimates decrease as more training rows are supplied and remain small once the initialization size is moderately large. The remaining samples show that larger contexts do not always produce monotone changes for individual points. Samples 3 and 4 settle into intermediate probabilities, while Samples 5 and 6 move toward high probability estimates after some substantial early variation. 
+It's also interesting to select a few out-of-sample data points to see how individual predictions vary with initialization size.  @fig-icl-predictions shows these patterns for both models with six different data points sampled at random from across the probability range. Instances 1 and 2 converge to very small probability estimates. Instance 1 is highly unstable at smaller initialization sizes, moving between very high and much lower probability estimates before dropping near zero at the largest sizes. Instance 2 follows a steadier pattern: its estimates decrease as more training rows are supplied and remain small once the initialization size is moderately large. The remaining instances show that larger contexts do not always produce monotone changes for individual points. Instances 3 and 4 settle into intermediate probabilities, while Instances 5 and 6 move toward high probability estimates after some substantial early variation. 
 
 ```{r}
 #| label: fig-icl-predictions
 #| echo: false
-#| out-width: 8-%
+#| out-width: 80%
 #| fig-width: 8
 #| fig-height: 5
 #| fig-cap: "The effect of 'training' set size on selected individual predictions. The same random numbers were used to sample from the training set for each point."
 
 icl_predictions |>
+  mutate(
+    id = as.character(id),
+    id = gsub("Sample", "Instance", id),
+    id = factor(id)
+  ) |>
   ggplot(aes(sample, .pred_Yes, col = model, pch = model)) +
   geom_point() +
   geom_line(alpha = 1 / 2) +
@@ -3136,7 +3145,7 @@ icl_predictions |>
   theme(legend.position = "top")
 ```
 
-One remarkable aspect of this visualization is that both implementations exhibit highly similar patterns across almost every sample. The random numbers were fixed so that, for each replicate and sample size, both models used the same data. Given this, the patterns for the two independent implementations follow each other over sample sizes. The correlations were computed for each sample, and these ranged from `r icl_corrs[1]` to `r icl_corrs[2]`. 
+One remarkable aspect of this visualization is that both implementations exhibit highly similar patterns across almost every instance. The random numbers were fixed so that, for each replicate and sample size, both models used the same data. Given this, the patterns for the two independent implementations follow each other over sample sizes. The correlations were computed for each instance, and these ranged from `r icl_corrs[1]` to `r icl_corrs[2]`. 
 
 ### Resistance to Irrelevant Predictors {#sec-cls-pfn-features}
 
@@ -3182,84 +3191,55 @@ More recently, @hu2026 discusses TabPFN's resistance to non-informative predicto
 
 These foundational models are sensitive to data ordering. For example, one can generate different results if the order of the predictor columns or the class levels of the data (outcome or predictor) changes from run to run. This causes a slight increase in _model variance_. As we will discuss in @sec-cls-ensembles and @sec-ensembles, one way to improve unstable models is to create multiple realizations of the model and then average their outputs to produce the final prediction. Bagging, boosting, and random forests are examples of this strategy. 
 
-In addition to using different data orders to induce variation, TabPFN preprocesses the data differently when multiple estimators are requested. 
+TabPFN is a pretrained so model variance cannot be computed in the same way as bagging or similar ensembles. On top of this, the model was trained on an enormous amount of data so we expect the model variance to be inconsequential. Instead replicating the model, the TabPFN preprocesses the data differently when multiple estimators are requested. Some examples of quanties that are varied over estimators:
 
-Once each row has multiple estimates under different configurations, the values are averaged to produce the final prediction. 
+- Predictor column orderings, which change feature grouping and positional relationships inside the network.
+- Class-label orderings, so outcome classes are mapped to different learned class embeddings.
+- Orderings for predictor categories, so qualitative predictors are encoded differently.
+- External preprocessing configurations. For example, some estimators use median/IQR scaling plus squashing and low-rank summary columns, while others use percentile/rank-style transformed predictors and omit principal component-like features.
 
-How much do the predictions change over different data configurations? To assess this, we used the forestation data with reshuffled row orders and the levels of the sole qualitative predictor (county), trained a TabPFN model, and then predicted the test data. This was performed twelve times. From here, we examined many randomly selected prediction replicates across ensemble sizes of 2 to 10. For each distinct row of the predicted data, we saved the individual probability estimates for each estimator and converted them into a logit scle. @fig-cls-tabpfn-ensemble shows a smoothing spline fit to logit's standard deviation as a function of the mean, per ensemble size. There is no meaningful shift in variation as ensemble members are added; the curves for these data show significant overlap.  
+Once each unknown row has multiple estimates under different configurations, the values are averaged to produce the final prediction. 
 
 ```{r}
-#| label: bagging-var
+#| label: cls-tabpfn-ensemble
 #| include: false
-#| cache: true
 
-bag_pred_var <- NULL
-for (iter in 1:12) {
-  set.seed(iter)
-  for (bags in (1:5) * 2) {
-    bag_fit <- bagger(class ~ ., data = forested_train, times = bags)
-    bag_pred <- 
-      predict(bag_fit, forested_train, type = "prob") |> 
-      bind_cols(forested_train) |> 
-      add_rowindex() |> 
-      mutate(estimate_index = iter, num_estimators = bags) |> 
-      select(.row, estimate_index, class, .pred_Yes, num_estimators)
-    bag_pred_var <- bind_rows(bag_pred_var, bag_pred)
-  }
-}
-
-bag_pred_var <- 
-  bag_pred_var |> 
-  mutate(
-    logit = binomial()$linkfun(.pred_Yes), 
-    logit = ifelse(is.infinite(logit), sign(logit) * 10, logit),
-    Model = "Bagged Tree")
+results_load("forested_tabpfn_ens")
+max_est <- max(tabpfn_ens_res$num_estimators)
+prob_changes <-
+  tabpfn_ens_res |>
+  select(id, .pred_Yes, num_estimators, iteration) |>
+  pivot_wider(
+    id_cols = c(id, iteration),
+    names_from = "num_estimators",
+    values_from = ".pred_Yes"
+  ) |>
+  mutate(change = abs(`1` - `16`)) |>
+  summarize(
+    mean = mean(change, na.rm = TRUE) * 100 |> round(1),
+    max = max(change, na.rm = TRUE) * 100 |> round(1)
+  )
 ```
+
+To understand how individual predictions change as the number of estimators increases, we reevaluated the six instances shown in @fig-icl-predictions. Using the full training set, we varied the number of estimators from 1 to `r max_est`. To capture the overall variability, we repeated this process five times with different starting seeds. The results are shown in @fig-cls-tabpfn-ensemble. The figure shows the predictions on the logit scale so that the differences in the values can be discerned. There are very few differences in the curves across instances, and the variability from seed to seed is negligible. Across each of the instances, the average change from the predictions from a single estimator to the most number of estimators was `r round(prob_changes$mean, 1)`% with a maximum value of `r round(prob_changes$max, 1)`%. 
+
 ```{r}
 #| label: fig-cls-tabpfn-ensemble
 #| echo: false
 #| warning: false
 #| message: false
-#| out-width: 90%
-#| fig-width: 9
-#| fig-height: 3.6
-#| fig-cap: Variation in TabPFN and bagged tree predictions for different numbers of estimators in an ensemble.
+#| out-width: 80%
+#| fig-width: 8
+#| fig-height: 5
+#| fig-cap: Changes in the TabPFN predicted probabilites for the data shown in @fig-icl-predictions using different number of estimators. Each instance was repeated 5 times under the 5 different seeds.
 
-load("../RData/ensemble_estimates.RData")
-
-bind_rows(
-  ensemble_estimates |> 
-    mutate(Model = "TabPFN", .row = as.integer(.row)),
-  bag_pred_var
-)  |>
-  mutate(Model = factor(Model, levels = c("TabPFN", "Bagged Tree"))) |> 
-  summarise(
-    mean = mean(logit),
-    sd = sd(logit),
-    std_err = sd / sqrt(length(logit)),
-    .by = c(Model, .row, num_estimators)
-  ) |>
-  mutate(
-    `# Estimators` = format(num_estimators)
-  ) |>
-  ggplot(aes(mean, sd, col = `# Estimators`)) +
-  geom_line(
-    stat = "smooth",
-    se = FALSE,
-    method = "loess",
-    formula = y ~ x,
-    linewidth = 1.2,
-    alpha = 3 / 4,
-    span = 1 / 2
-  ) +
-  facet_wrap(~ Model, scale = "free_x") +
-  theme_bw() +
-  scale_color_viridis_d(option = "plasma") +
-  labs(x = "Mean Logit", y = "Logit Std. Dev", color = "# Estimators")
+tabpfn_ens_res |>
+  ggplot(aes(num_estimators, logit, col = as.factor(iteration))) +
+  geom_line(linewidth = 3 / 4, show.legend = FALSE, alpha = 1 / 2) +
+  facet_wrap(~id) +
+  labs(x = "# Estimators", y = "Logit[Prob]")
 ```
 
-As a counterpoint, the figure also shows the same analysis for bagged tree models with the same ensemble sizes. In this panel, we see that the variation in the logits is very high with two estimators, but it drops significantly as more estimators are included. 
-
-Ensembles thrive on propagating model variation via prediction replicates. This figure indicates that the multiple TabPFN estimates do not significantly increase prediction diversity as new replicates are added. Therefore, adding multiple estimators may not help much, at least for this data set. We'll also see in @sec-cls-pfn-forestation that there is a weak signal in a very low-noise setting when adding estimators for both TabPFN and TabICL. There is a very small, measurable improvement, much smaller than we see when ensembling high-variance models (e.g., trees).  However, this may not be the case for other data sets with more class levels and additional qualitative predictors. 
+Ensembles thrive on propagating model variation via prediction replicates. This figure indicates that the multiple TabPFN estimates do not significantly increase prediction diversity as more estimators are added. Therefore, adding multiple estimators may not help much, at least for this data set. We'll also see in @sec-cls-pfn-forestation that there is a weak signal in a very low-noise setting when adding estimators for both TabPFN and TabICL. There is a very small, measurable improvement, much smaller than we see when ensembling high-variance models (e.g., trees).  However, this may not be the case for other data sets with more class levels and additional qualitative predictors. 
 
 ## Chapter References {.unnumbered}
