@@ -21,12 +21,14 @@ library(mirai)
 library(spatialsample)
 library(embed)
 library(bestNormalize)
+library(baguette)
 library(gt)
 library(probably)
 library(patchwork)
 library(paletteer)
 library(brulee)
 library(tidyposterior)
+library(splines)
 
 # ------------------------------------------------------------------------------
 # set options
@@ -354,13 +356,25 @@ align_equations <- function(
     for (j in seq_len(n_terms)) {
       val <- coefs[i, j]
       num_str <- formatC(abs(val), format = "f", digits = digits)
-      sym_str <- if (nzchar(symbols[j])) paste0("\\,", symbols[j]) else ""
+      if (nzchar(symbols[j])) {
+        sym_str <- paste0("\\,", symbols[j])
+      } else {
+        sym_str <- ""
+      }
 
       if (j == 1) {
-        sign_str <- if (val < 0) "-" else ""
+        if (val < 0) {
+          sign_str <- "-"
+        } else {
+          sign_str <- ""
+        }
         parts[j + 1] <- paste0("& ", sign_str, " & ", num_str, sym_str)
       } else {
-        sign_str <- if (val < 0) "{}-{}" else "{}+{}"
+        if (val < 0) {
+          sign_str <- "{}-{}"
+        } else {
+          sign_str <- "{}+{}"
+        }
         parts[j + 1] <- paste0("& ", sign_str, " & ", num_str, sym_str)
       }
     }
@@ -2437,7 +2451,7 @@ Let's start by discussing the general process for training a prior fitted networ
 
 We've said that these models are trained on vast amounts of data. For the models under discussion here, all training data are simulated. Existing, real data sets, such as those found on the UCI Machine Learning Database, are not used for training. That's where the "prior" in PFN comes in. We'll discuss the nature of the simulated data sets in the next section, followed by the model structure. For now, let's assume we have generated a large number of distinct data sets and want to train our model. 
 
-The general idea for this training regimen starts with @muller2021transformers. They determined that if a sufficiently advanced neural network was trained on sufficient relevant data, it could produce results that approximate the posterior of a Bayesian model. They went about proving this using Gaussian Process models.  In their case, classification models were optimized using cross-entropy (e.g., multinomial negative log-likelihood), and they showed a theoretical justification for this choice. 
+The general idea for this training regimen starts with @muller2021transformers. They determined that if a sufficiently advanced neural network was trained on sufficient relevant data, it could produce results that approximate the posterior predictive distribution of a Bayesian model. They went about verifying this using Gaussian Process models.  In their case, classification models were optimized using cross-entropy (e.g., multinomial negative log-likelihood), and they showed a theoretical justification for this choice: minimizing cross-entropy over simulated data sets minimizes the expected divergence between the network output and the true posterior predictive distribution under the data prior. 
 
 At a high level, SGD is used for model training but on a much larger scale. A concrete example comes from Appendix E.1 of the @qu2025tabicl, which describes the different phases of training the model. For example, during the first 160K optimization steps, they use a batch size of 4, with each batch containing 1,024 data points. After this, they use single batches of randomly sampled sizes in different phases. They also used the Adam optimizer, learning rate schedules, and so on. 
 
@@ -2518,5 +2532,714 @@ Data-generating mechanisms can be created very quickly and do not require storag
 Training proceeded over 2 million iterations, each with a batch size of 64 data sets. This means that 128 million synthetic data sets were used for training. @qu2026tabiclv2 reports that 82 million datasets were used to train the second version of TabICL.
 
 We'll discuss how these models can handle non-informative or very weakly informative predictors in @sec-cls-pfn-features.  
+
+### Model Structure {#sec-cls-pfn-model}
+
+What is the architecture of the pretrained model? This depends on the implementation. In this section, the details follow version 3.0 of TabPFN, specifically its default classification model. The inference code and pretrained weights can be inspected, and most of the details below come from doing so^[Keep in mind that the rate of change for these models is high; the details are likely to change over time, but the core operations should be stable.]. Much less has been published about how the model was trained. This means that some of our discussions about why the architecture is the way it is reflect our supposition about the authors' intent. In some cases, little is written about why things are done as they are. For the remainder of this section, our use of "TabPFN" should be assumed to be version 3.0, unless otherwise noted. As we will see in @sec-cls-icl-rate, TabPFN and TabICL have remarkably similar results. For a broader perspective on these models, see @bilovs2026mechanistic.
+
+A few of TabPFN's architectural settings are used in the notation below and may change in future versions:
+
+- The maximum number of classes: $C_{max} = 160$
+- The default embedding dimension: $p_{emb} = 128$
+- The number of features per group: $g = 3$
+- The number of distribution inducing points: $n_{ind} = 128$
+- The number of `[CLS]` tokens: $k = 4$
+- The standardized aggregation dimension: $p_{agg} = k \times p_{emb} = 512$
+
+Keeping to the same convention used previously, here is a summary of TabPFN's network as applied to the forestation data^[For simplicity, the dimensions use the 16 original predictors. TabPFN's initial preprocessing can append a few derived columns, so the network may see slightly more columns than this. The parameter counts are unaffected.]. Each step is discussed in the subsequent sections, and "unknown rows" refers to the data being predicted.
+
+1. **Preprocessing** (no parameters):
+   - General preprocessing
+   - A completeness indicator is computed for each cell.
+   - Each of the 16 columns is mean-imputed and standardized
+   - Output: a value and an indicator for each of the 16 columns, per data point.
+2. **Feature grouping** (no parameters)
+   - Each cell is replaced by a circularly shifted group of $g = 3$ sibling columns, concatenated with their 3 indicators, giving 6 values per cell.
+3. **Cell embedding layer** maps each cell's 6 values to a 128-dimensional vector:
+   - Linear operation from 6 to 128: 896 parameters
+   - Target-aware term: each training row's class vector, from a learned 160 × 128 table, is added to all of its cell embeddings, using 20,480 parameters
+4. **Feature-distribution embedder**: 3 induced self-attention blocks with the same structure but separate parameters, each with 2 cross-attention stages. The output dimension is 128 per cell.
+   - Each block, using 289,872 parameters:
+     - 128 learned inducing points (128 dimensions each) using 16,384 parameters
+     - Cross-attention Stage 1
+       - Attention projections (query, key, value, and output): 65,536 parameters
+       - Query-scaling MLPs: 10,576 parameters
+       - GELU MLP with layer sizes [128, 256, 128] using 65,536 parameters
+       - 3 normalization layers (128 dimensions each) using 384 parameters
+     - Cross-attention Stage 2: the same as Stage 1 but without query scaling, using 131,456 parameters
+   - Feature-distribution embedder parameters: 869,616
+5. **Column aggregator** (cross-feature interaction): 4 learned `[CLS]` tokens are prepended to each row's 16 feature tokens, giving a sequence of 20 tokens; 3 transformer blocks with 8 heads. The output shape is (4 × 128) per row.
+   - 4 `[CLS]` tokens (128 dimensions each) using 512 parameters
+   - Rotary positional embedding frequencies (fixed, non-learnable): 8 values
+   - Output layer normalization (128 dimensions) using 128 parameters
+   - Each block, using 131,328 parameters:
+     - Attention projections (query, key, value, and output): 65,536 parameters
+     - GELU MLP with layer sizes [128, 256, 128] using 65,536 parameters
+     - 2 normalization layers (128 dimensions each) using 256 parameters
+   - Column aggregator parameters: 394,624
+6. **Flatten to the ICL dimension** (no parameters): the 4 `[CLS]` vectors are concatenated into a per-row embedding of dimension 4 × 128 = 512.
+7. **In-context (ICL) target encoder**: each training row's class label is added to its 512-dimensional embedding via a learned 160 × 512 embedding table, using 81,920 parameters.
+8. **ICL transformer**: 24 blocks with the same structure but separate parameters and 8 attention heads (head dimension 64), where all rows attend to the training rows only. The output dimension is 512 for each row.
+   - Each block, using 2,139,904 parameters:
+     - Attention projections (query, key, value, and output): 1,048,576 parameters
+     - Query-scaling MLPs using 41,728 parameters
+     - GELU MLP with layer sizes [512, 1024, 512] using 1,048,576 parameters
+     - 2 normalization layers (512 dimensions each) using 1,024 parameters
+   - ICL transformer parameters: 51,357,696
+   - Followed by an output layer normalization (512 dimensions) using 512 parameters
+9. **Output head**: the output shape is $n_{unk} \times C$
+   - Many-class retrieval decoder with head dimension 64 and 6 heads:
+     - Query projection (unknown embeddings, 512 to 384): 196,992 parameters
+     - Key projection (train embeddings, 512 to 384): 196,992 parameters
+     - Query-scaling MLPs: 33,408 parameters
+     - Initial class probability estimates.
+     - Softmax
+   - Output head parameters: 427,392
+
+In total, there are 53,153,136 pretrained parameters. This count is the same regardless of the number of predictors, the number of categorical levels, or the number of classes (as long as $C \le C_{max}$). The vast majority of the parameters (`r round(51357696 / 53153136 * 100, 1)`%) are in the 24 ICL blocks.
+
+One aspect of these models worth mentioning before digging into the details: the final prediction can be based on multiple estimators. This will be discussed more in @sec-cls-pfn-ensembles, but the idea is similar to ensembling models and is implemented differently from traditional ensemble methods. The current default in TabPFN and TabICL is to average the results of 8 estimators to make the final predictions. 
+
+The following subsections detail each step of the model.
+
+#### Preprocessing {#sec-cls-pfn-preprocessing}
+
+There are two preprocessing stages to keep separate. First, the software that calls the network creates a prepared version of the predictor set before the values enter the neural network. Second, the neural network itself applies a fixed internal preprocessing step. The first stage can vary across estimators, while the second stage is part of the architecture described below. Both stages use only statistics from the training set.
+
+For a single estimator, the first stage is fixed^[TabPFN 3.0 stores exactly two preprocessing configurations for this stage, and a single estimator always uses the first.]. Each numeric predictor is centered by its median and scaled by its interquartile range. The scaled values are then smoothly compressed to remain within $\pm 3$. Qualitative predictors are converted to integer codes. This stage also appends a small number of low-rank linear summaries of the full predictor set, similar in spirit to principal components, and a column that identifies each row so that duplicated rows can be distinguished. Missing values are left as they are.
+
+When two or more estimators are used, preprocessing is deterministic for a fixed random seed but intentionally varies across estimators to increase ensemble diversity. Half of the estimators instead replace each predictor with its percentile so it has an approximately uniform distribution, and no low-rank summaries are added. Other configuration options, which also apply to a single estimator, are random orderings of the features, the class levels, and the codes for qualitative predictors.
+
+After this estimator-level preprocessing, the internal preprocessing begins. Each entry of the predictor table is conceptualized as a _cell_. Every value is transformed into a two-element representation containing the predictor value and a numeric code indicating its completeness. Possible codes are:
+
+- 0 for finite and observed values
+- -2 when data are missing
+- +2 for positive infinity
+- +4 for negative infinity
+
+In other words, each cell of the prepared data has a value channel and a completeness channel (i.e., a two-dimensional vector).
+
+Next, every non-finite value is mean-imputed using the column means of the complete (finite) values from the training set. Only the predictor values are altered; the completeness codes are never imputed or rescaled.
+
+Finally, a centering-and-scaling step is applied to every column using statistics from the imputed training set, and extreme results are truncated at $\pm 100$. This replaces the location and scale from the first stage; what remains is the change in the shape of each distribution. Because the imputation mean equals the complete-case column mean, it is subtracted back out during centering, so the value channel for every entry that was originally missing ends up encoded as zero. The completeness channel still records whether that zero came from an observed value or a missing value.
+
+#### Feature Groupings {#sec-cls-pfn-feature-grouping}
+
+At this point, the data columns are no longer the original predictors. Preprocessing has transformed them, appended a few derived columns, and placed everything in a random order. To avoid confusion, we'll use _feature_ to mean one of the columns that the network receives and reserve _predictor_ for the original data. There are slightly more features than the $p$ predictors but, as before, we'll write the dimensions using $p$ for simplicity.
+
+The next step in the network, described in @sec-cls-pfn-distribution, works on one feature at a time: each cell is re-expressed according to where its value falls among the other rows of the same feature. This creates a problem. The network has no parameters that belong to a specific feature, so it only knows a feature through the distribution of its values. If we examine one predictor at a time and two features have the same distribution, a value of 0.9 in one is represented in exactly the same way as a value of 0.9 in the other. The network can see that a row has a large value and a small value, but it has lost track of which feature each one came from. If only one of those features relates to the outcome, that distinction matters. 
+
+@tbl-collapse-before shows a small example with four features that have each been converted to percentiles, so that all four have the same uniform distribution. The first two rows are identical except that the values of $F_1$ and $F_2$ are exchanged. Taking one feature at a time, the cell for $F_1$ in the first row and the cell for $F_2$ in the second row are indistinguishable: both hold 0.9, and both sit at the same place in the same distribution.
+
+::: {.columns}
+::::: {.column width="25%"}
+:::::
+
+::::: {.column width="50%"}
+  | Row | $F_1$ | $F_2$ | $F_3$ | $F_4$ |
+  | :-- | :---: | :---: | :---: | :---: |
+  | 1   |  0.9  |  0.1  |  0.5  |  0.3  |
+  | 2   |  0.1  |  0.9  |  0.5  |  0.3  |
+  | 3   |  0.4  |  0.7  |  0.2  |  0.8  |
+  | 4   |  0.6  |  0.3  |  0.9  |  0.1  |
+  | 5   |  0.2  |  0.8  |  0.7  |  0.6  |
+  | 6   |  0.7  |  0.4  |  0.1  |  0.5  |
+
+  : Six rows of four features that share the same distribution. {#tbl-collapse-before}
+:::::
+
+::::: {.column width="25%"}
+:::::
+:::
+
+@qu2026tabiclv2 call this _representation collapse_: features that should be distinct collapse into a single representation. It is not an unusual situation. The percentile transformation of @sec-cls-pfn-preprocessing produces it for every numeric predictor, and binary features with similar frequencies are another example.
+
+TabPFN's remedy, adopted from TabICL, is to place the values of $g = 3$ features in each cell instead of one. The cells in position $j$ receive the values of the features that are one, two, and four positions after it, returning to the first feature when the end is reached^[The publications describe this differently. @qu2026tabiclv2 and @grinsztajn2026tabpfn define the group for feature $j$ as features $j$, $j + 1$, and $j + 3$. The software produces the same sets of three features but stores each one position earlier, so a feature's own value is generally not in its own position.]. There is still one group per position, so the data dimensions do not change, but each cell now holds three values and their three completeness codes, for a total of six numbers.
+
+The assignment follows a fixed rule and involves no randomness. The software makes three copies of the data, circularly shifts their columns by $2^0 = 1$, $2^1 = 2$, and $2^2 = 4$ positions, and stacks the results. With the features numbered from 1 to $p$, the group in position $j$ is
+
+$$
+G_j = \left(F_{1 + (j \bmod p)},\; F_{1 + ((j + 1) \bmod p)},\; F_{1 + ((j + 3) \bmod p)}\right)
+$$
+
+where the modulo operation produces the return to the first feature. For the four features in @tbl-collapse-before, the groups are
+
+$$
+\begin{aligned}
+G_1 &= (F_2, F_3, F_1) & \qquad G_2 &= (F_3, F_4, F_2) \\
+G_3 &= (F_4, F_1, F_3) & \qquad G_4 &= (F_1, F_2, F_4)
+\end{aligned}
+$$
+
+@tbl-collapse-after shows the same rows after grouping. Before grouping, the 0.9 from $F_1$ in the first row and the 0.9 from $F_2$ in the second row were indistinguishable. Now, no cell in the first row has the same contents as any cell in the second row. For example, the groups that list these features first hold (0.9, 0.1, 0.3) and (0.9, 0.5, 0.1). Because $F_1$ and $F_2$ keep different company, the network can tell them apart even though their own values have the same distribution.
+
+::: {.columns}
+::::: {.column width="15%"}
+:::::
+
+::::: {.column width="70%"}
+  | Row | $G_1$           | $G_2$           | $G_3$           | $G_4$           |
+  | :-- | :-------------: | :-------------: | :-------------: | :-------------: |
+  | 1   | (0.1, 0.5, 0.9) | (0.5, 0.3, 0.1) | (0.3, 0.9, 0.5) | (0.9, 0.1, 0.3) |
+  | 2   | (0.9, 0.5, 0.1) | (0.5, 0.3, 0.9) | (0.3, 0.1, 0.5) | (0.1, 0.9, 0.3) |
+  | 3   | (0.7, 0.2, 0.4) | (0.2, 0.8, 0.7) | (0.8, 0.4, 0.2) | (0.4, 0.7, 0.8) |
+  | 4   | (0.3, 0.9, 0.6) | (0.9, 0.1, 0.3) | (0.1, 0.6, 0.9) | (0.6, 0.3, 0.1) |
+  | 5   | (0.8, 0.7, 0.2) | (0.7, 0.6, 0.8) | (0.6, 0.2, 0.7) | (0.2, 0.8, 0.6) |
+  | 6   | (0.4, 0.1, 0.7) | (0.1, 0.5, 0.4) | (0.5, 0.7, 0.1) | (0.7, 0.4, 0.5) |
+
+  : The rows from @tbl-collapse-before after grouping. Each position holds the values of the features one, two, and four positions after it. {#tbl-collapse-after}
+:::::
+
+::::: {.column width="15%"}
+:::::
+:::
+
+Every feature appears in three groups. The shifts of one, two, and four positions are chosen so that, when there are seven or more features, no two of them are grouped together more than once. Each feature then has six different companions.
+
+Since preprocessing has already placed the features in an estimator-specific random order, the companions of a feature are arbitrary. They are not the neighboring predictors in the original data, and the grouping does not exploit any natural ordering of the predictors. It also means that a different ordering produces different groups, which is one reason that these models are sensitive to the order of the predictors (see @sec-cls-pfn-ensembles).
+
+Grouping is not the only protection against collapse. The class information added in the next section and the position information used in @sec-cls-pfn-aggregation also help keep features distinct. Perhaps for this reason, the benefit of grouping is modest; @qu2026tabiclv2 report that it yields smaller gains than their other changes and that groups larger than three did not help.
+
+#### Initial Cell and Target Embeddings {#sec-cls-pfn-initial-embedding}
+
+After grouping, each cell contains six numbers: the three grouped feature values and the three corresponding completeness codes. If we denote these six numbers for row $i$ and position $j$ as $\boldsymbol{x}_{ij}$, a learned linear projection maps them to a 128-dimensional cell embedding:
+
+$$
+\boldsymbol{H}_{ij} = \boldsymbol{W}_{emb}\, \boldsymbol{x}_{ij} + \boldsymbol{b}_{emb}
+$$
+
+where $\boldsymbol{W}_{emb}$ is $128 \times 6$ and $\boldsymbol{b}_{emb}$ has 128 entries. The projection mixes the grouped values and completeness codes immediately; after this point, missingness is no longer carried as a separate channel.
+
+For classification, label information is then added to the training rows only. The next two stages summarize the data: first within each feature and then within each row. Without the outcome, those summaries could only describe the overall distribution of a feature. By including the class at this point, the network can represent how a feature's values differ between classes and can judge which features are relevant before any information is discarded [@qu2026tabiclv2]. It also helps with the representation collapse problem of the previous section, since two features with the same distribution probably have different relationships with the outcome.
+
+Each outcome class is represented by a learned 128-dimensional vector, up to the class limit $C_{max} = 160$. These vectors form a table $\boldsymbol{Y}_{emb}$ of size $C_{max} \times 128$. The table is initialized so that the first 128 class vectors are orthonormal^[They have a length of one and have pairwise dot products of zero. Since $C_{max}$ is larger than 128, the remaining class vectors start as random unit vectors.]; all of the vectors are then learned during pretraining. When multiple estimators are used, the classes may be matched to different rows of the table in each one. Regardless of the ordering, each training row receives the vector that corresponds to its observed class. 
+
+For a training row whose observed class is $c_i$, the vector for that class is added to every cell embedding in the row:
+
+$$
+\boldsymbol{H}_{ij} = \boldsymbol{W}_{emb}\, \boldsymbol{x}_{ij} + \boldsymbol{b}_{emb} + \boldsymbol{y}_{c_i}
+$$
+
+where $\boldsymbol{y}_{c_i}$ is row $c_i$ of $\boldsymbol{Y}_{emb}$. The same class vector is used across all feature positions. Unknown rows do not receive a label vector, since their outcomes are the quantities to be predicted. They obtain class information indirectly: in the next section, each feature is summarized using the training rows only, and all rows are then re-expressed relative to that summary. A second, separate label embedding is added later at the row-summary stage (see @sec-cls-pfn-icl).
+
+#### Feature-Distribution Embedding {#sec-cls-pfn-distribution}
+
+Before proceeding, recall that each cell in our ($n \times p$) array is now a 128-dimensional vector. 
+
+The feature-distribution embedder serves several purposes. First, it adds context about each feature's distribution. A value of 1.5 means something different in a symmetric feature than in a strongly skewed or bimodal one. Preprocessing has already fixed the location and scale. This step augments each cell with a learned description of where its value falls relative to the training rows in the same feature position. Unlike the fixed centering/scaling used in preprocessing, this is achieved through a learned, nonlinear mechanism whose parameters were tuned during pretraining on a large number of synthetic datasets with widely varying distributions.
+
+Second, this process will use a version of row attention (@sec-cls-row-attention). This produces a learned co-representation for one feature position at a time. Each cell's embedding is re-expressed as a learned function of itself and the training rows in its column. Unknown rows never influence the training rows or one another, so an unknown row's embedding does not depend on which other unknown rows are processed with it. 
+
+The model will eventually have to compare training rows with unknown rows. This application of attention sets up an apples-to-apples comparison between the two that will occur during the model's in-context learning.
+
+The attention process used here is a little different from the two previously described. We previously focused on _self_-attention, where the same data supply the queries, keys, and values. In our current situation, *cross-attention* uses one data source for the queries and another for the keys and values.
+
+TabPFN uses three induced self-attention blocks for its feature-distribution embedding, a design that originated with the Set Transformer [@lee2019set]. Each block contains two cross-attention stages:
+
+- Stage 1, where inducing points attend to training rows.
+- Stage 2, where all rows attend to the results of Stage 1.
+
+Stage 1 has its own pretrained set of learned query inputs, denoted as $\boldsymbol{\Theta}$, which is $128 \times 128$. These $n_{ind} = 128$ rows are the inducing vectors^[That the number of inducing vectors ($n_{ind}=128$) equals the embedding dimension ($p_{emb}=128$) is coincidental.]. They are the same for every dataset and every feature, and you can think of them as 128 questions the network has learned to ask about any feature. The values in $\boldsymbol{\Theta}$ are used as the query data for attention, while our embeddings serve as the keys and values (as we'll see shortly). Since there are three blocks, each has its own distinct $\boldsymbol{\Theta}$ matrix.
+
+Both stages use row attention. Within a single feature position (column), the rows attend to one another. Here, this is done indirectly by having the inducing points $\boldsymbol{\Theta}$ attend to the training rows' embeddings for that column. The reason is computational. Direct row attention would require an $n \times n$ attention matrix for every column. Routing the computations through a small, fixed number of inducing points instead requires $n_{ind} \times n_{tr}$ and $n \times n_{ind}$ matrices, so the cost grows linearly with the number of rows.
+
+Stage 1 is the first action: cross-attention between the inducing points and the $n_{tr}$ training points. This produces an array of size $n_{ind} \times p_{emb}$ ($128 \times 128$) for each column, containing the attended inducing vectors. There is one vector per inducing point, each built from a weighted average of the training rows' embeddings for that column, with weights reflecting how strongly each training row matched that inducing point. We'll label the results as $\boldsymbol{H}_{prot}$. Unlike $\boldsymbol{\Theta}$, they are specific to our data and are similar to _prototype points_. Prototypes in machine learning are vectors chosen or estimated to represent a distribution [@HastieEtAl2017, chapt. 13]. These can be data points selected from a sample or estimated. $\boldsymbol{H}_{prot}$ can be thought of as a fixed-size set of distributional reference values. Since it depends only on the training set, it can be computed once and reused for any unknown samples.
+
+Stage 2 begins once $\boldsymbol{H}_{prot}$ has been computed, and the roles change. The queries are now the cell embeddings that entered the block, for every row (training and unknown), and $\boldsymbol{H}_{prot}$ supplies the keys and values. Each cell's embedding is updated using a weighted combination of the reference values for its column. The output of Stage 2 is the block's output. It has the same dimensions as the block's input: one 128-dimensional vector for each cell.
+
+Recall that the training rows' embeddings include their class vectors. The summary in $\boldsymbol{H}_{prot}$ therefore not only describes the feature's distribution; it also describes how the feature's values are distributed within each class. When the unknown rows attend to $\boldsymbol{H}_{prot}$ in Stage 2, this is the first point at which they receive outcome information.
+
+The cross-attention block has many moving parts, and we'll see its pattern applied repeatedly later in the network. Before we get into the minutiae, let's illustrate the primary computations using an extremely simplified scenario. The real process operates on 128-dimensional embeddings that include the class information. The example shown below is unsupervised and in two raw dimensions. This will give us a sense of what this part of the network is doing without getting buried in details. This illustration won't perfectly match the actual process, but it will demonstrate the goal of cross-attention. We'll follow this with a description of the complete process.
+
+@fig-cross-attention-1 shows a simplified low-dimensional example with two classes. The left panel shows a small training set (solid points) with two classes and two distributions resembling interleaved crescents. The axes represent two embeddings. The empty circles are nine inducing points^[We chose these inducing points to be a regular grid, not because they are realistic, but to show how the resulting values change during this process.]. The patterns indicate that the inducing points know nothing about any training set; several sit in regions with no training rows at all. In this example, we simplify the computations by using a very small embedding size, setting the attention matrices to the identity matrix (e.g., $\boldsymbol{W}_{q} = \boldsymbol{I}$), and omitting a few ancillary steps.
+
+```{r}
+#| label: fig-cross-attention-1
+#| echo: false
+#| out-width: 90%
+#| fig-width: 9
+#| fig-height: 3
+#| fig-cap: A hypothetical example of Stage 1 of cross-attention for a two-class training set.
+
+load("../RData/feature_distribution_embedder.RData")
+
+stage_1_orig <-
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
+  scale_color_manual(values = c("#088BBEFF", "#FF3F38FF"))
+
+stage_1_proto <-
+  fde_train |>
+  ggplot(aes(A, B)) +
+  lims(x = c(-3.0, 3.0), y = c(-3.0, 3.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2]))
+
+for (i in 1:nrow(fde_prototypes)) {
+  dat_tmp <- bind_cols(
+    fde_inducing |> slice(i),
+    fde_prototypes |> slice(i) |> select(A_old = A, B_old = B)
+  )
+  stage_1_proto <-
+    stage_1_proto +
+    geom_segment(
+      data = dat_tmp,
+      aes(xend = A_old, yend = B_old),
+      linewidth = 1 / 2,
+      alpha = 1 / 2,
+      arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+      show.legend = FALSE
+    )
+}
+
+(stage_1_orig +
+  geom_point(data = fde_inducing, pch = 1, cex = 3)) +
+  (stage_1_proto +
+    geom_point(data = fde_inducing, pch = 1, cex = 3)) +
+  (stage_1_orig +
+    geom_point(data = fde_prototypes, pch = 1, cex = 3))
+```
+
+The middle panel shows Stage 1, where cross-attention uses the training-set points to shift the 9 inducing points to $\boldsymbol{H}_{prot}$. The right panel shows that the inducing points are projected to be consistent with the training-set distribution(s).
+
+Stage 2 starts from these shifted points. It uses all data (train and unknown) as queries, with $\boldsymbol{H}_{prot}$ as keys and values. The resulting attended values are also combined with their original values via a residual connection. 
+
+```{r}
+#| label: fig-cross-attention-2
+#| echo: false
+#| out-width: 95%
+#| fig-width: 9.2
+#| fig-height: 3
+#| fig-cap: A hypothetical example of Stage 2 of cross-attention for two example points.
+
+stage_2_orig <-
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  geom_point(data = fde_followed, pch = 0, cex = 4.5) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2]))
+
+stage_2_1 <-
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  geom_point(
+    data = fde_stage_2_weights |> filter(type == "Training"),
+    aes(size = weight),
+    alpha = 3 / 4,
+    show.legend = FALSE
+  ) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
+  scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
+  geom_point(
+    data = fde_followed |> filter(type == "Training"),
+    pch = 0,
+    cex = 4.5
+  ) +
+  geom_segment(
+    data = fde_followed |> filter(type == "Training"),
+    aes(xend = A_new, yend = B_new),
+    linewidth = 1 / 2,
+    alpha = 1 / 2,
+    arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+    show.legend = FALSE
+  )
+
+stage_2_2 <-
+  fde_train |>
+  mutate(class = ifelse(class_coord > 0, "1", "2")) |>
+  ggplot(aes(A, B)) +
+  geom_point(aes(col = class), show.legend = FALSE, cex = 3, alpha = 2 / 4) +
+  geom_point(
+    data = fde_stage_2_weights |> filter(type == "Unknown"),
+    aes(size = weight),
+    alpha = 3 / 4
+  ) +
+  lims(x = c(-1.7, 2.1), y = c(-1.5, 2.0)) +
+  coord_equal() +
+  theme_bw() +
+  labs(x = expression(E[1]), y = expression(E[2])) +
+  scale_size_continuous(breaks = (1:6) / 10, limits = c(0, .8)) +
+  geom_point(
+    data = fde_followed |> filter(type == "Unknown"),
+    pch = 0,
+    cex = 4.5
+  ) +
+  geom_segment(
+    data = fde_followed |> filter(type == "Unknown"),
+    aes(xend = A_new, yend = B_new),
+    linewidth = 1 / 2,
+    alpha = 1 / 2,
+    arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+    show.legend = FALSE
+  )
+
+stage_2_orig + stage_2_1 + stage_2_2
+```
+
+@fig-cross-attention-2 shows Stage 2. The left panel again shows the training set along with two points in empty squares. These points show how cross-attention can move data points toward the training set. The empty square on the left is a training point, while the one on the right represents a new, unknown sample. The middle panel focuses on the training set point; its projection is very close to the original since it is already consistent with itself. The solid black points are the Stage 1 prototype states, and their size indicates how much attention weight they receive from the point being updated. Here, the inducing points near the training point in question have relatively high weights. On the right, the same process is applied to the unknown sample, whose value is far from the training set. Only two nearby inducing points have high weight and pull the unknown to be just on the outskirts of the training set. 
+
+The literature often describes operations like these as "distribution-aware." Beyond the anthropomorphizing, this term doesn't really describe what is happening. The inducing vectors in $\boldsymbol{\Theta}$ are learned during pretraining and are the same across datasets and features. The answers to the questions that they pose, $\boldsymbol{H}_{prot}$, are specific to the feature and act as its prototypes: "stand-ins" that give a fixed-size summary of how the training rows are distributed.
+
+::: {.important-box}
+In this simplified version, the first stage of cross-attention coerced our inducing points' distribution to resemble the observed data. It recontextualized the inducing points to _our_ data. 
+
+The second stage does the same thing in reverse, using our observed data. It pulls our data to the more realistic prototypes. The blended values are added to the row's own vector (the residual connection). This preserves the original information and adds more context about which prototypes it resembled and how strongly.
+:::
+
+Now we describe the process and its operations. The process starts by normalizing the inducing points and our observed features. TabPFN uses RMSNorm to do this. We keep the unnormalized values for the residual connections.
+
+After normalization, Stage 1 occurs. The inducing points and attention parameter matrices are all estimated during pretraining. Operationally, the attention is split across 8 heads. Each head has its own projections that map the full 128-dimensional vectors to 16 dimensions, so the $128 \times 128$ matrices $\boldsymbol{W}_q$, $\boldsymbol{W}_k$, and $\boldsymbol{W}_v$ can be viewed as eight $128 \times 16$ matrices placed side by side. Each head computes its own attention weights and attended values.
+
+One extra step occurs before the attention weights are computed. With a softmax, the weights must sum to one across all $n_{tr}$ training rows. As the training set grows, the weights are spread over more rows, and the attention can lose focus. To counter this, each projected query is multiplied, element by element, by a learned factor. The factor is the product of the results of two small MLP submodels: one takes $\log(n_{tr})$ as its only input, and the other takes the query itself. Larger queries produce larger dot products and, therefore, a more concentrated set of weights. The softmax is then applied as usual. The attended values from the 8 heads are concatenated and passed through a final linear projection. We denote the results as $\boldsymbol{\Theta}_a$.
+
+The newly adjusted inducing points $\boldsymbol{\Theta}_a$ are then combined with a residual connection to their values (pre-normalization), producing $\boldsymbol{\Theta}_r$. These values are then used in an MLP that first re-normalizes them, then passes them through a hidden layer with 256 units and GELU activation (see @fig-relu-activations). The resulting features are then added back to $\boldsymbol{\Theta}_r$ to produce our new inducing points previously labeled as $\boldsymbol{H}_{prot}$. This concludes Stage 1.
+
+Stage 2 begins at this point. Its inputs are $\boldsymbol{H}_{prot}$ and the cell embeddings that originally entered the block; the embeddings have not been changed by Stage 1. It has the same structure as Stage 1, with its own parameters, except that:
+
+- The combined training and unknown data serve as queries.
+- $\boldsymbol{H}_{prot}$ plays the roles of keys and values.
+- There is no extra multiplier to improve the softmax because it is now computed over a fixed set of 128 vectors and no longer depends on the size of the training set.
+
+This two-stage process repeats in each of the three consecutive blocks, with each block's output feeding the next.
+
+#### Column Aggregator {#sec-cls-pfn-aggregation}
+
+The two primary goals of the column aggregator module are: 
+
+- Let the features within a row interact. Until now, each feature position has been processed separately.
+- Regardless of the number of features, reduce each row to a representation with a fixed size.
+
+For the first point, note that this module works on one row at a time. No information moves between rows here.
+
+The second point is interesting. In our data, the number of columns $p$ will vary across datasets. The earlier parts of the network don't mind, since they apply the same weights to every cell or column. However, the in-context learning blocks that follow require each row to be a single vector of fixed length. This part of the network resolves that mismatch. 
+
+Let's look at where we currently are. Coming into this module, our embedding data are still ($n \times p$) where each cell in that array is a 128-dimensional vector. For each row, the embedding data are
+
+$$
+\boldsymbol{E}_i = \bigl[\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip} \bigr] \quad (p \times p_{emb})
+$$
+
+where each $\boldsymbol{e}$ is a vector of size $p_{emb} = 128$. 
+
+The column aggregator will now augment that data structure with a small set of learned `[CLS]` tokens, as described in @sec-cls-row-attention, which we'll denote as $\boldsymbol{t}$. For $k = 4$ tokens, the result is a learned vector of length $p_{emb} = 128$. Now, for a given row, we have 
+
+$$
+\boldsymbol{E}_i^+ = \bigl[\, \underbrace{\boldsymbol{t}_1, \dots, \boldsymbol{t}_4}_{k \text{ [CLS] tokens}},\ \underbrace{\boldsymbol{e}_{i1}, \dots, \boldsymbol{e}_{ip}}_{p \text{ feature tokens}} \,\bigr]  \quad ((k + p) \times p_{emb}).
+$$
+
+The same initial `[CLS]` token values are prepended to each row. During attention, these tokens provide designated positions that can collect information from the feature tokens, reducing a variable-length feature sequence to a fixed number of row-summary vectors. They are similar in spirit to the inducing vectors in the previous block, but their role is different: inducing vectors summarize a feature distribution across rows, while `[CLS]` tokens summarize features within a single row.  
+
+On its own, attention treats a row's feature tokens as an unordered set: permute the feature tokens and the corresponding outputs permute with them, while the `[CLS]` summaries have no direct way to know which position a feature occupied. To give each feature token a position within the estimator's current feature order, the attention process in this module applies rotary positional embeddings, called RoPE [@su2024roformer]. RoPE rotates query and key vectors using position-dependent angles, so attention scores can depend on relative token positions. This matters because the model has no per-feature parameters. The same pretrained weights process every feature of every dataset, so position in the current feature order is the only "address" available for telling otherwise similar feature tokens apart. The `[CLS]` tokens occupy the first $k$ positions of the same sequence, so a summary can also depend on where a feature token sits relative to it. The order of the features is random, but relative positions are still informative: because of the grouping in @sec-cls-pfn-feature-grouping, tokens that are close to one another share some of their features. RoPE adds no learned parameters and can be evaluated for variable sequence lengths. 
+
+The primary operation in this module is a sequence of three column attention blocks. They have the same structure but separate parameters, and are very similar to those in previous discussions. Each block has a straightforward set of steps: 
+
+1. Normalize the augmented data (RMSNorm, in this case).
+2. Column-based self-attention with RoPE, using 8 heads of dimension 16 (as before).
+3. Add a residual connection to the augmented data (pre-normalization).
+4. RMSNorm.
+5. A standard MLP architecture with a layer containing 256 units and GELU activation. 
+6. Another residual connection to the data produced by Step 3. 
+
+Unlike the first stage of the previous module, no query multiplier appears before the softmax.
+
+The third block takes a shortcut. Only the $k = 4$ `[CLS]` positions are needed after this module, so the last block computes its results for those positions alone. The queries are the four `[CLS]` vectors as they stand after the first two blocks. By this point, they have already absorbed information from the features, so they are no longer the original learned $\boldsymbol{t}_1, \dots, \boldsymbol{t}_4$. The keys and values are still the entire processed sequence (all $k + p$ token positions). The results are the same as running the block on the whole sequence and discarding the feature tokens. After this, one final RMSNorm is applied to the reduced set of $k$ vectors.
+
+Before this point, the number of tokens per row depends on the dataset. After the last block, every row has the same dimension: $k = 4$ vectors of 128 dimensions. The last step is to flatten these into a single vector of $p_{agg} = k \times p_{emb} = 512$ scalars. The choice of $k$ therefore sets the width of the rest of the network, since 512 is the dimension used by all of the ICL blocks. 
+
+#### In-Context Learning Blocks {#sec-cls-pfn-icl}
+
+This module is the core of how this foundational model operates. Its operations are very similar to those we have already seen, but the scale changes dramatically: there are _24 attention blocks in sequence_, each working with 512-dimensional row vectors, and together they hold about 97% of the model's parameters. These blocks use row attention where:
+
+- The combined training and unknown rows are the queries.
+- The training rows serve as keys and values.
+
+Each block forms queries from every row and keys/values from the training rows. The attention weights indicate which training rows are most relevant to each query row, and the block adds back a learned projection of the attended training-row values.
+
+This applies to both the training rows and the unknown rows. In each block, the training rows attend to one another, so their representations are refined from block to block. The unknown rows follow along, attending to the current state of the training rows. As in @sec-cls-pfn-distribution, unknown rows never influence the training rows or one another, so the result for an unknown row does not depend on which other rows are being predicted.
+
+Before the first ICL block is applied, the target information is injected a second time. Recall from @sec-cls-pfn-initial-embedding that each training row's class vector (a row of the $C_{max} \times 128$ table $\boldsymbol{Y}_{emb}$) was added to its cell embeddings; that signal has since passed through the feature-distribution embedder and been pooled into each training row's 512-dimensional summary by the column aggregator. A second, separate table of size $C_{max} \times 512$, denoted as $\boldsymbol{Y}_{icl}$, now re-asserts the outcome at the row level: the appropriate row of $\boldsymbol{Y}_{icl}$ is added to each training row's summary vector. Like $\boldsymbol{Y}_{emb}$, this table was initialized to be orthonormal and then learned during pretraining (it accounts for the 81,920 target-encoder parameters counted earlier). The unknown rows again receive nothing.
+
+These label terms are what make the attention steps below informative. The unknown rows never receive a label term of their own. Instead, when an unknown row attends to the training rows it most resembles, the content it retrieves includes those rows' label terms. The label information flows from the training rows to the unknown rows through the attention weights. The ICL label embeddings are added only once, before the first block. After that, the signal is preserved and transformed through the residual, attention, and MLP sublayers across the 24-block stack.
+
+The details of each block most resemble Stage 1 in @sec-cls-pfn-distribution:
+
+1. Normalize the 512 values in each row with RMSNorm.
+2. Project all rows to queries and the training rows to keys and values.
+3. Multiply the queries by the query multiplier.
+4. Apply a row-wise softmax to generate the attention weights.
+5. Compute the attended values for each head.
+6. Concatenate the heads and apply a linear projection.
+7. Add a residual connection from the pre-normalized values.
+8. Apply RMSNorm to the result.
+9. Apply an MLP with one hidden layer of 1,024 units and GELU activation.
+10. Add a second residual connection from the values produced in step 7.
+
+The query multiplier returns because the softmax is once again computed over the $n_{tr}$ training rows. Unlike the feature-distribution embedder, there are no inducing points here: each block computes attention weights between every row and every training row, which is the main source of the computational cost of these models.
+
+With a row dimension of 512 and 8 attention heads, each head has a dimension of 64^[In the pretrained model, training rows use all 8 KV heads in the usual way. Unknown rows still use 8 query heads, but those queries attend to a single shared KV head from the training rows. This multi-query-attention path is what reduces the train-set information that must be cached for later predictions.].
+
+After the 24 blocks, RMSNorm is applied to the results.
+
+The output of this module is the pair of arrays for the training rows ($n_{tr} \times 512$) and the unknown rows ($n_{unk} \times 512$). These are sent to the next module to produce the class probabilities for our unknown samples.
+
+#### Output Head {#sec-cls-pfn-output}
+
+At this point, we can translate our embeddings into class probability estimates for the unknown samples. For a more conventional model, we would linearly project the embeddings into $C$ columns and then apply softmax to obtain probability-like outputs. 
+
+Although the ICL process has indirectly used our target embeddings (via the training rows), we'll use cross-attention again to solve the problem. 
+
+TabPFN uses separate linear operations with different pretrained weights to transform the $n_{unk}$ rows and the $n_{tr}$ rows from 512 to 384 dimensions. Cross-attention is applied in a new way: 
+
+- The $n_{unk}$ unknown rows serve as the queries 
+- The $n_{tr}$ training rows are the keys.
+- The values are binary indicators generated from a one-hot encoding of the training outcome column, up to the model's maximum supported class count, $C_{max}$. 
+
+This time, there are 6 attention heads, each with a dimension of 64. In the default classifier checkpoint used here, the decoder also applies the learned query multiplier before the softmax. 
+
+Since the values are binary and attention produces a weighted average of them, we can view the attended values as initial class-probability estimates [@watson1964smooth;@nadaraya1964estimating;@wang2022flexible]. These are produced for each head, and we use an overall average of the estimates for each row. Conceptually, this gives us an array of $n_{unk} \times C_{max}$ probability estimates. In the implementation, the one-hot values are computed in class chunks and padded to the architectural width. For a data set with fewer than $C_{max}$ classes, the extra class positions receive no training-row votes and are discarded before producing the final probabilities.
+
+The remaining initial estimates are converted to log-transformed scores
+
+$$
+\eta_{ic} \;=\; \log\bigl(\max(\hat{p}_{ic}, \epsilon) + 3\epsilon\bigr).
+$$
+
+where $\epsilon = 10^{-5}$ is used to avoid $\log(0)$. We divide these retained scores by a temperature (0.9 for this model) and apply a final softmax over the retained class columns to produce the final class probability estimates. 
+
+Now that we've described the model's inner workings, let's consider a few practical aspects: the rate at which ICL becomes effective, TabPFN's robustness to non-informative predictors, and how ensembling works. 
+
+### In Context Learning Rate {#sec-cls-icl-rate}
+
+The ICL module is the most important part of the architecture. Based on our training data, the ICL machinery can relate what it learned from the simulated data during training to the current problem's data. However, how much data do we need to provide for the model to learn the correct context? Foundational models can be computationally expensive, even during prediction, so it makes sense to understand how performance changes as we use more of our project's training data to "prime the pump." 
+
+To better understand, the forestation training set was sampled in various sizes, and these data were used to initialize the model. To measure performance, out-of-sample predictions were generated^[Unfortunately, using the test set.], and the Brier score and the area under the ROC curve were computed. This was repeated 25 times, and the random numbers used to sample the training set were standardized so that both implementations used the same data in each replicate. 
+
+@fig-icl-metrics shows how the metrics changed over data size. The 0.05, 0.50, and 0.95 predicted quantiles of the replicate runs are reflected in the center line and shaded regions. We can see that performance on extremely small samples is at the no-information rate for the Brier score, with a high degree of replicate-to-replicate variation. The models rank samples well almost immediately, while calibration (via the Brier score) takes much longer. As data size increases, performance improves, and variation shrinks considerably. The trajectories of both metrics appear to improve only marginally with larger sample sizes, suggesting that additional data might yield only slight improvements. 
+
+```{r}
+#| label: fig-icl-metrics
+#| echo: false
+#| out-width: 60%
+#| fig-width: 6
+#| fig-height: 4
+#| fig-cap: "Performance changes over 'training' set sizes. The line represents the estimated median performance value, and the shaded regions indicate the predicted 5% and 95% quantiles for the 25 replicates per sample size."
+
+results_load("forested_pfn_grid")
+
+qr_brier_pfn <-
+  quantreg::rq(
+    .estimate ~ ns(log2(samples), df = 3),
+    tau = c(0.05, 0.5, 0.95),
+    data = pfn_icl_metrics |> filter(.metric == "brier_class")
+  )
+qr_roc_pfn <-
+  quantreg::rq(
+    .estimate ~ ns(log2(samples), df = 5),
+    tau = c(0.05, 0.5, 0.95),
+    data = pfn_icl_metrics |> filter(.metric == "roc_auc")
+  )
+qr_brier_icl <-
+  quantreg::rq(
+    .estimate ~ ns(log2(samples), df = 5),
+    tau = c(0.05, 0.5, 0.95),
+    data = icl_icl_metrics |> filter(.metric == "brier_class")
+  )
+qr_roc_icl <-
+  quantreg::rq(
+    .estimate ~ ns(log2(samples), df = 5),
+    tau = c(0.05, 0.5, 0.95),
+    data = icl_icl_metrics |> filter(.metric == "roc_auc")
+  )
+
+log_n_grid <- tibble(samples = 2^seq(2, 12, length.out = 100))
+icl_ranges <-
+  bind_rows(
+    predict(qr_brier_pfn, log_n_grid) |>
+      as_tibble() |>
+      set_names(c("lower", "median", "upper")) |>
+      mutate(.metric = "brier_class", model = "TabPFN") |>
+      bind_cols(log_n_grid),
+    predict(qr_roc_pfn, log_n_grid) |>
+      as_tibble() |>
+      set_names(c("lower", "median", "upper")) |>
+      mutate(.metric = "roc_auc", model = "TabPFN") |>
+      bind_cols(log_n_grid),
+    predict(qr_brier_icl, log_n_grid) |>
+      as_tibble() |>
+      set_names(c("lower", "median", "upper")) |>
+      mutate(.metric = "brier_class", model = "TabICL") |>
+      bind_cols(log_n_grid),
+    predict(qr_roc_icl, log_n_grid) |>
+      as_tibble() |>
+      set_names(c("lower", "median", "upper")) |>
+      mutate(.metric = "roc_auc", model = "TabICL") |>
+      bind_cols(log_n_grid)
+  ) |>
+  mutate(
+    .metric = ifelse(.metric == "brier_class", "Brier Score", "ROC AUC")
+  )
+
+bind_rows(pfn_icl_metrics, icl_icl_metrics) |>
+  mutate(
+    .metric = ifelse(.metric == "brier_class", "Brier Score", "ROC AUC")
+  ) |>
+  ggplot(aes(samples)) +
+  geom_point(aes(y = .estimate), alpha = 1 / 20, cex = 1) +
+  scale_x_continuous(transform = log2_trans()) +
+  facet_grid(.metric ~ model, scales = "free_y") +
+  geom_line(
+    aes(y = median),
+    data = icl_ranges,
+    col = "#009F3FFF",
+    linewidth = 1
+  ) +
+  geom_ribbon(
+    aes(ymax = upper, ymin = lower),
+    data = icl_ranges,
+    fill = "#8FDA04FF",
+    alpha = 1 / 4
+  ) +
+  labs(col = NULL, pch = NULL, x = "Training Set Size", y = NULL) +
+  theme(legend.position = "top")
+```
+
+It's also interesting to select a few out-of-sample data points to see how individual predictions vary with initialization size.  @fig-icl-predictions shows these patterns for both models with six different data points sampled at random from across the probability range. Instances 1 and 2 converge to very small probability estimates. Instance 1 is highly unstable at smaller initialization sizes, moving between very high and much lower probability estimates before dropping near zero at the largest sizes. Instance 2 follows a steadier pattern: its estimates decrease as more training rows are supplied and remain small once the initialization size is moderately large. The remaining instances show that larger contexts do not always produce monotone changes for individual points. Instances 3 and 4 settle into intermediate probabilities, while Instances 5 and 6 move toward high probability estimates after some substantial early variation. 
+
+```{r}
+#| label: fig-icl-predictions
+#| echo: false
+#| out-width: 80%
+#| fig-width: 8
+#| fig-height: 5
+#| fig-cap: "The effect of 'training' set size on selected individual predictions. The same random numbers were used to sample from the training set for each point."
+
+icl_predictions |>
+  mutate(
+    id = as.character(id),
+    id = gsub("Sample", "Instance", id),
+    id = factor(id)
+  ) |>
+  ggplot(aes(sample, .pred_Yes, col = model, pch = model)) +
+  geom_point() +
+  geom_line(alpha = 1 / 2) +
+  facet_wrap(~id) +
+  scale_x_continuous(transform = log2_trans()) +
+  labs(col = NULL, pch = NULL, x = "Training Set Size", y = "Pr[Forested]") +
+  scale_color_manual(values = c("#D84D16FF", "#132157FF")) +
+  theme(legend.position = "top")
+```
+
+One remarkable aspect of this visualization is that both implementations exhibit highly similar patterns across almost every instance. The random numbers were fixed so that, for each replicate and sample size, both models used the same data. Given this, the patterns for the two independent implementations follow each other over sample sizes. The correlations were computed for each instance, and these ranged from `r icl_corrs[1]` to `r icl_corrs[2]`. 
+
+### Resistance to Irrelevant Predictors {#sec-cls-pfn-features}
+
+Recall that, for simpler MLP models, @sec-nnet-preprocessing emphasized the need to remove irrelevant predictors from the training. A simulation study was presented in @sec-irrelevant-predictors, in which the performance of MLP models fell by about 40% when multiple noise columns were present in the data. 
+
+Interestingly, two other neural network models are shown in @fig-irrelevant-predictors: TabNet and TabPFN. TabNet [@arik2021tabnet] is a tabular deep learning model that "uses sequential attention to choose which features to reason from at each decision step." This happens separately for each row in the data. Generally speaking, "feature selection" refers to removing _original predictors_ from a model to make it more parsimonious and improve performance by eliminating extraneous predictors. TabNet's procedure is more akin to _embedding selection_, since it occurs midway through the network and cannot make the prediction process functionally independent of the original predictors. We can see from @fig-irrelevant-predictors that TabNet also suffers when noise columns are added to the training data. 
+
+TabPFN (versions 2.5 and 3.0), however, is not compromised in the same way. While one factor seems to drive this robustness to irrelevant predictors, there are several aspects of the model that contribute. One idea is that the algorithm used to generate the simulated training data biases the final model towards a sparser feature set. In @hollmann2025accurate, they note that 
+
+> "Disjoint subgraphs lead to features that are marginally independent of the target if they are not connected to the target node, reflecting real-world scenarios with uninformative predictors."
+
+They also show evidence of version 2's resistance to irrelevant columns. This is also consistent with the evolution from TabPFN v1 to later versions: the original row-token architecture mixed the predictors early and was less resistant to uninformative columns, while versions 2.5 and 3 preserve feature/cell structure before the final row-level ICL stage [@hollmann2022tabpfn].
+
+With a very large corpus of simulated data sets used to train the model, it is possible that adding a percentage of noisy (or barely supervised) features has imparted some degree of immunity to the model. 
+
+While not shown in @fig-irrelevant-predictors, TabICL also has resistance to uninformative predictors. Since this is an open-source model, we have more definitive information regarding how it was trained. The prior for the model's supervised structure assigns 70% probability to an MLP-based SCM and 30% to a tree-based SCM [@qu2025tabicl]. It also induces uninformative predictors by initializing weights to zero in blocks, thereby eliminating the effects of one or more predictors.
+
+A useful way to understand the contrast is through _rotational invariance_. As we saw with PCA in @fig-pca-rotation, a rotation can occur when our data matrix $X$ is multiplied by some orthogonal matrix $Q$. That product results in a rotation of the original data. Rotational invariance is a property of a model when it produces the same predictions with the rotated data as with the original data. K-nearest neighbors (via Euclidean distance) is a good example. Using a distance metric, we find the same set of neighbors in both the original and rotated spaces. It also implies that the model prefers no specific _direction_ in the data since it has no fixed axes.
+
+That property becomes a disadvantage when irrelevant information is confined to specific columns. Saying "these predictors are noise" is an axis-aligned statement, and a rotationally invariant method has no privileged axes to select or ignore. As a counter-example, most tree-based models make splits of the data one predictor at a time. This means the actual axis of rotation matters, and this class of models is not rotationally invariant (and also resistant to extra predictors).
+
+@ng2004 studied this property for penalized logistic regression and found that the L<sub>2</sub> penalty resulted in invariance, but the L<sub>1</sub> version did not. He also noted other algorithms that are rotationally invariant: most SVM kernels, ordinary logistic regression, and multilayer neural networks. In their research, they showed why rotational invariance works against feature selection:
+
+> [...] rotationally invariant algorithms are unlikely to be effective feature selection algorithms, particularly in settings where only a small subset of the features are relevant, and the dimension of the input $p$ is significantly larger than the training set size $n_{tr}$.
+
+(Notation was made to be consistent with our work)
+
+This is highly consistent with our simulation study in @sec-feature-selection. @grinsztajn2022 make a similar argument: 
+
+> neural networks struggle to learn irregular patterns of the target function, and their rotation invariance hurts their performance, in particular when handling the numerous uninformative features present in tabular data.
+
+TabPFN is _not_ rotation invariant for several reasons: 
+
+- Preprocessing is fit and applied feature by feature, so a rotated data matrix will not generally receive the same transformation as the original matrix.
+- Feature grouping creates ordered, circular-shifted groups of columns, and the cell embedding applies a shared linear projection to those grouped scalar values and missingness indicators.
+- The pre-ICL attention stages keep explicit feature positions: the feature-distribution embedder works within each grouped feature position across rows, and the column aggregator mixes feature tokens within a row before collapsing them to row summaries.
+
+These mechanisms also make the model sensitive to the current feature order; changing the column order changes the feature groups and positional relationships seen by the network. A rotation is a different, stronger transformation: it mixes signal and noise across all columns, removing the axis-aligned irrelevance that TabPFN can exploit. Non-invariance is necessary for robustness, but not sufficient. For example, TabNet is not rotationally invariant and was still harmed.
+
+More recently, @hu2026 discusses TabPFN's resistance to non-informative predictors and also provides a set of robustness experiments related to random and/or correlated predictor columns. 
+
+### Ensembling {#sec-cls-pfn-ensembles}
+
+These foundational models are sensitive to data ordering. For example, one can generate different results if the order of the predictor columns or the class levels of the data (outcome or predictor) changes from run to run. This causes a slight increase in _model variance_. As we will discuss in @sec-cls-ensembles and @sec-ensembles, one way to improve unstable models is to create multiple realizations of the model and then average their outputs to produce the final prediction. Bagging, boosting, and random forests are examples of this strategy. 
+
+TabPFN is a pretrained so model variance cannot be computed in the same way as bagging or similar ensembles. On top of this, the model was trained on an enormous amount of data so we expect the model variance to be inconsequential. Instead replicating the model, the TabPFN preprocesses the data differently when multiple estimators are requested. Some examples of quanties that are varied over estimators:
+
+- Predictor column orderings, which change feature grouping and positional relationships inside the network.
+- Class-label orderings, so outcome classes are mapped to different learned class embeddings.
+- Orderings for predictor categories, so qualitative predictors are encoded differently.
+- External preprocessing configurations. For example, some estimators use median/IQR scaling plus squashing and low-rank summary columns, while others use percentile/rank-style transformed predictors and omit principal component-like features.
+
+Once each unknown row has multiple estimates under different configurations, the values are averaged to produce the final prediction. 
+
+```{r}
+#| label: cls-tabpfn-ensemble
+#| include: false
+
+results_load("forested_tabpfn_ens")
+max_est <- max(tabpfn_ens_res$num_estimators)
+prob_changes <-
+  tabpfn_ens_res |>
+  select(id, .pred_Yes, num_estimators, iteration) |>
+  pivot_wider(
+    id_cols = c(id, iteration),
+    names_from = "num_estimators",
+    values_from = ".pred_Yes"
+  ) |>
+  mutate(change = abs(`1` - `16`)) |>
+  summarize(
+    mean = mean(change, na.rm = TRUE) * 100 |> round(1),
+    max = max(change, na.rm = TRUE) * 100 |> round(1)
+  )
+```
+
+To understand how individual predictions change as the number of estimators increases, we reevaluated the six instances shown in @fig-icl-predictions. Using the full training set, we varied the number of estimators from 1 to `r max_est`. To capture the overall variability, we repeated this process five times with different starting seeds. The results are shown in @fig-cls-tabpfn-ensemble. The figure shows the predictions on the logit scale so that the differences in the values can be discerned. There are very few differences in the curves across instances, and the variability from seed to seed is negligible. Across each of the instances, the average change from the predictions from a single estimator to the most number of estimators was `r round(prob_changes$mean, 1)`% with a maximum value of `r round(prob_changes$max, 1)`%. 
+
+```{r}
+#| label: fig-cls-tabpfn-ensemble
+#| echo: false
+#| warning: false
+#| message: false
+#| out-width: 80%
+#| fig-width: 8
+#| fig-height: 5
+#| fig-cap: Changes in the TabPFN predicted probabilites for the data shown in @fig-icl-predictions using different number of estimators. Each instance was repeated 5 times under the 5 different seeds.
+
+tabpfn_ens_res |>
+  ggplot(aes(num_estimators, logit, col = as.factor(iteration))) +
+  geom_line(linewidth = 3 / 4, show.legend = FALSE, alpha = 1 / 2) +
+  facet_wrap(~id) +
+  labs(x = "# Estimators", y = "Logit[Prob]")
+```
+
+Ensembles thrive on propagating model variation via prediction replicates. This figure indicates that the multiple TabPFN estimates do not significantly increase prediction diversity as more estimators are added. Therefore, adding multiple estimators may not help much, at least for this data set. We'll also see in @sec-cls-pfn-forestation that there is a weak signal in a very low-noise setting when adding estimators for both TabPFN and TabICL. There is a very small, measurable improvement, much smaller than we see when ensembling high-variance models (e.g., trees).  However, this may not be the case for other data sets with more class levels and additional qualitative predictors. 
 
 ## Chapter References {.unnumbered}
