@@ -1306,16 +1306,24 @@ Another significant difference is that symmetric, oblivious trees are created wi
 #| fig-align: "center"
 #| out-width: "90%"
 #| fig-cap: A symmetric and oblivious tree produced by CatBoost
-set.seed(1)
+set.seed(12)
 ctb_example_fit <-
   boost_tree(trees = 3, mode = "classification", tree_depth = 3) |>
   set_engine("catboost") |>
   fit(class ~ ., data = forested_train |> select(-county))
 
-ctb_example_fit |>
+ctb_party <-
+  ctb_example_fit |>
   extract_fit_engine() |>
-  as.party(data = forested_train |> select(-county), tree = 2) |>
-  ggparty() +
+  as.party(data = forested_train |> select(-county), tree = 2)
+
+# Oblivious trees can have terminal nodes without any training data. ggparty
+# can't draw a plot for these, so only plot the others and label the empty ones.
+ctb_terminal <- nodeids(ctb_party, terminal = TRUE)
+ctb_has_data <- intersect(ctb_terminal, fitted(ctb_party)[["(fitted)"]])
+ctb_no_data <- setdiff(ctb_terminal, ctb_has_data)
+
+ggparty(ctb_party) +
   geom_edge() +
   geom_edge_label(
     aes(label = breaks_label),
@@ -1329,7 +1337,15 @@ ctb_example_fit |>
     fill = "white",
     size = 7
   ) +
+  geom_node_label(
+    aes(label = "no data"),
+    ids = ctb_no_data,
+    size = 5,
+    label.size = 0,
+    nudge_y = -0.03
+  ) +
   geom_node_plot(
+    ids = ctb_has_data,
     gglist = list(
       geom_bar(
         aes(x = "", fill = class),
@@ -1646,15 +1662,16 @@ Looking at the two columns on the right-hand side, the number of model coefficie
 #| label: cls-ensemble-compare
 #| include: false
 # Code in https://github.com/aml4td/forested_data/blob/main/R/compare-ensembles.R
-ensemble_best_row <- which.min(ensemble_compare_res$median)
-ensemble_best <- as.character(ensemble_compare_res$model[ensemble_best_row])
-ensemble_best_brier <- signif(ensemble_compare_res$median[ensemble_best_row], 3)
+results_load("forested_ensembles_compare")
+ensemble_best_row <- which.min(brier_class_ensembles_compare_res$median)
+ensemble_best <- as.character(brier_class_ensembles_compare_res$model[ensemble_best_row])
+ensemble_best_brier <- signif(brier_class_ensembles_compare_res$median[ensemble_best_row], 3)
 ```
 
-How well do these models perform relative to previously discussed techniques?  @fig-cls-ensemble-compare visualizes the Brier score results across models. The Bayesian methods in @sec-compare-resample-bayes were used to estimate the probability distributions for the best candidates of each model. The intervals show the 0.05, 0.50, and 0.95 quantiles. Currently, the `r ensemble_best` model has the smallest Brier score with a Bayesian point estimate of `r ensemble_best_brier`.
+How well do these models perform relative to previously discussed techniques?  @fig-cls-ensemble-compare-brier visualizes the Brier score results across models. The Bayesian methods in @sec-compare-resample-bayes were used to estimate the probability distributions for the best candidates of each model. The intervals show the 0.05, 0.50, and 0.95 quantiles. Currently, the `r ensemble_best` model has the smallest Brier score with a Bayesian point estimate of `r ensemble_best_brier`.
 
 ```{r}
-#| label: fig-cls-ensemble-compare
+#| label: fig-cls-ensemble-compare-brier
 #| echo: false
 #| warning: false
 #| out-width: 70%
@@ -1662,7 +1679,20 @@ How well do these models perform relative to previously discussed techniques?  @
 #| fig-height: 5
 #| fig-cap: "Comparisons of current forestation models. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in Brier scores of +/- 0.01 is practical."
 #| fig-alt: "Two-panel figure comparing all forestation models discussed so far. The left panel is a dot-and-whisker plot of Brier scores with 90% credible intervals, ordered from best to worst. Tree-based models cluster at higher Brier scores than the leading models. The right panel shows horizontal bars for the probability of practical equivalence, indicating that single tree models have virtually no chance of matching the currently best-performing models."
-p_ensemble_compare
+p_brier_class_ensembles_compare
+```
+
+
+
+```{r}
+#| label: fig-cls-ensemble-compare-roc
+#| echo: false
+#| warning: false
+#| out-width: 70%
+#| fig-width: 6
+#| fig-height: 5
+#| fig-cap: "Comparisons of current forestation models using the area under the ROC curve. The intervals are 90% credible intervals. The bars on the right show the probability of practical equivalence to the current best model, assuming that a difference in AUC scores of +/- 0.01 is practical."
+p_roc_auc_ensembles_compare
 ```
 
 ## Chapter References {.unnumbered}
