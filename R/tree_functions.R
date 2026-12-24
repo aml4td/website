@@ -32,3 +32,24 @@ tree_complexity_stats <- function(x) {
     dplyr::mutate(.estimator = "none")
   dplyr::bind_rows(preds, rules)
 }
+
+# ggparty (<= 1.0.0.1) merges aesthetic mappings by resetting the class to
+# "uneval". ggplot2 >= 4.0 mappings are S7 objects, so that drops the
+# `ggplot2::mapping` class and `ggplot()` rejects the result. Rebuild the
+# merged mapping with `aes()` instead. Remove once ggparty is fixed upstream.
+if (
+  utils::packageVersion("ggparty") <= "1.0.0.1" &&
+    utils::packageVersion("ggplot2") >= "4.0.0"
+) {
+  utils::assignInNamespace(
+    "adjust_mapping",
+    function(default_mapping, mapping) {
+      if (is.null(mapping)) {
+        return(default_mapping)
+      }
+      merged <- utils::modifyList(unclass(default_mapping), unclass(mapping))
+      ggplot2::aes(!!!merged)
+    },
+    ns = "ggparty"
+  )
+}
