@@ -11,6 +11,7 @@ knitr:
 #| include: false
 
 source("../R/_common.R")
+source("../R/results_functions.R")
 # source("../R/_themes_ggplot.R")
 
 # ------------------------------------------------------------------------------
@@ -18,17 +19,14 @@ source("../R/_common.R")
 library(rpart)
 library(partykit)
 library(tidymodels)
-library(mirai)
 library(gt)
 library(probably)
 library(patchwork)
-library(bonsai)
 library(rules)
 library(themis)
 library(ggforce)
 library(discrim)
 library(RANN)
-library(tabby)
 library(tidyposterior)
 
 # ------------------------------------------------------------------------------
@@ -37,7 +35,6 @@ library(tidyposterior)
 tidymodels_prefer()
 theme_set(theme_bw())
 set_options()
-daemons(parallel::detectCores())
 
 # ------------------------------------------------------------------------------
 
@@ -51,47 +48,8 @@ closest_point <- function(x, what = ".threshold", target = 0.5) {
 #| label: load-data
 #| include: false
 
-data(myopia, package = "aplore3")
-myopia_df <-
-  myopia |>
-  as_tibble() |>
-  select(-id) |>
-  rename(
-    year = studyyear,
-    class = myopic,
-    age = age,
-    female = gender,
-    spherical_equivalent_refraction = spheq,
-    axial_length = al,
-    anterior_chamber_depth = acd,
-    lens_thickness = lt,
-    vitreous_chamber_depth = vcd,
-    hours_sports = sporthr,
-    hours_reading = readhr,
-    hours_gaming = comphr,
-    hours_studying = studyhr,
-    hours_tv = tvhr,
-    near_work_activities = diopterhr,
-    mother_myopic = mommy,
-    father_myopic = dadmy
-  ) |>
-  mutate(
-    class = factor(tolower(class), levels = c("yes", "no")),
-    female = if_else(female == "Female", 1, 0),
-    mother_myopic = if_else(mother_myopic == "Yes", 1, 0),
-    father_myopic = if_else(father_myopic == "Yes", 1, 0)
-  ) |>
-  relocate(class)
-
-# ------------------------------------------------------------------------------
-
-set.seed(3571)
-myopia_split <- initial_split(myopia_df, strata = class)
-myopia_train <- training(myopia_split)
-myopia_test <- testing(myopia_split)
-
-set.seed(538)
-myopia_rs <- vfold_cv(myopia_train, repeats = 5)
+# Created by R/myopia_data.R in aml4td/myopia
+results_load("myopia_data")
 
 # ------------------------------------------------------------------------------
 
@@ -276,29 +234,24 @@ In future sections, we'll use two predictors in the myopia data to visualize the
 #| label: myopia-plain-fda
 #| include: false
 
-smol_grid <-
-  crossing(
-    `spherical equivalent refraction` = seq(-1, 5, length.out = 100),
-    `axial length` = seq(20, 25, length.out = 100)
-  )
-
-ends <- tribble(
-  ~`spherical equivalent refraction` , ~`axial length` , ~yes , ~no ,
-  NA_real_                           , NA_real_        , 0.0  , 1.0 ,
-  NA_real_                           , NA_real_        , 1.0  , 0.0
-)
-
 myopia_smol_formatted <-
   myopia_formatted |>
   select(`spherical equivalent refraction`, `axial length`, class)
 
-fda_plain_fit <- discrim_flexible(prod_degree = 2) |>
-  fit(class ~ ., data = myopia_smol_formatted)
-fda_plain_pred <- augment(fda_plain_fit, new_data = smol_grid)
-fda_plain_capture <-
-  augment(fda_plain_fit, new_data = myopia_smol_formatted) |>
-  filter(.pred_yes >= 0.5 & class == "yes") |>
-  nrow()
+# Fit by R/demo-fda.R in aml4td/myopia. The file also has the cost-sensitive fit
+# that is used in a later section.
+results_load("myopia_fda")
+
+format_fda_grid <- function(x) {
+  x |>
+    rename(
+      `spherical equivalent refraction` = spherical_equivalent_refraction,
+      `axial length` = axial_length
+    )
+}
+
+fda_plain_pred <- format_fda_grid(fda_plain_pred)
+fda_cost_pred <- format_fda_grid(fda_cost_pred)
 ```
 
 ::: {#fig-myopia-fda}
@@ -379,186 +332,95 @@ In this case, we'll try to build ML models while generally ignoring the imbalanc
 To get started, we'll fit a subset of models to these data and generally follow the process outlined in the previous chapters. There is little to no preprocessing required for these models. There is a single pair of highly correlated predictors, but that will be handled by the model in situations where multicorrelation is a concern. 
 
 ```{r}
-#| label: model-setup
-#| include: false
-
-# add classification costs
-cls_mtr <- metric_set(
-  brier_class,
-  roc_auc,
-  pr_auc,
-  kap,
-  mn_log_loss,
-  accuracy,
-  sensitivity,
-  specificity
-)
-ctrl_grid <- control_grid(
-  save_pred = TRUE,
-  parallel_over = "everything",
-  save_workflow = TRUE
-)
-ctrl_rs <- control_resamples(save_pred = TRUE, save_workflow = TRUE)
-```
-
-```{r}
-#| label: recipes
-#| include: false
-
-bare_rec <-
-  recipe(class ~ ., data = myopia_train)
-
-norm_rec <-
-  bare_rec |>
-  step_normalize(all_numeric_predictors())
-
-glmn_rec <-
-  bare_rec |>
-  step_interact(~ all_predictors():all_predictors()) |>
-  step_normalize(all_numeric_predictors())
-
-down_rec <-
-  bare_rec |>
-  step_downsample(class)
-
-down_glmn_rec <-
-  bare_rec |>
-  step_downsample(class) |>
-  step_interact(~ all_predictors():all_predictors()) |>
-  step_normalize(all_numeric_predictors())
-
-smote_rec <-
-  bare_rec |>
-  step_smote(class)
-
-smote_glmn_rec <-
-  bare_rec |>
-  step_smote(class) |>
-  step_zv(all_predictors()) |>
-  step_interact(~ all_predictors():all_predictors())
-
-rose_rec <-
-  bare_rec |>
-  step_rose(class)
-
-rose_glmn_rec <-
-  bare_rec |>
-  step_rose(class) |>
-  step_zv(all_predictors()) |>
-  step_interact(~ all_predictors():all_predictors())
-
-nm_rec <-
-  bare_rec |>
-  step_nearmiss(class)
-
-nm_glmn_rec <-
-  bare_rec |>
-  step_nearmiss(class) |>
-  step_zv(all_predictors()) |>
-  step_interact(~ all_predictors():all_predictors())
-```
-
-```{r}
 #| label: myopia-glmnet-plain
 #| include: false
-#| cache: true
 
-path <- 10^seq(-4, -0.6, by = 0.2)
+# Tuned by R/model-glmnet.R in aml4td/myopia
+results_load("myopia_glmnet_res")
 
-glmn_plain_spec <-
-  logistic_reg(penalty = tune(), mixture = tune()) |>
-  set_engine("glmnet", path_values = !!path)
-
-glmn_plain_wflow <- workflow(glmn_rec, glmn_plain_spec)
-
-glmn_plain_grid <- crossing(mixture = round((0:3) / 3, 2), penalty = path)
-
-glmn_plain_res <-
-  glmn_plain_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    grid = glmn_plain_grid
-  )
+myopia_glmnet_grid <-
+  myopia_glmnet_res |>
+  collect_metrics() |>
+  distinct(mixture, penalty)
 
 ###
 
-glmn_plain_best <- select_best(glmn_plain_res, metric = "brier_class")
-glmn_plain_fit <- fit_best(glmn_plain_res)
-glmn_plain_main <-
-  glmn_plain_fit |>
+myopia_glmnet_best <- select_best(myopia_glmnet_res, metric = "brier_class")
+myopia_glmnet_fit <- fit_best(myopia_glmnet_res)
+myopia_glmnet_main <-
+  myopia_glmnet_fit |>
   tidy() |>
   filter(estimate != 0 & !grepl("(_x_)|(Intercept)", term))
-glmn_plain_int <-
-  glmn_plain_fit |>
+myopia_glmnet_int <-
+  myopia_glmnet_fit |>
   tidy() |>
   filter(estimate != 0 & grepl("_x_", term))
 
 ###
 
-glmn_plain_alt_brier <-
-  show_best(glmn_plain_res, metric = "brier_class", n = 50) |>
+myopia_glmnet_alt_brier <-
+  show_best(myopia_glmnet_res, metric = "brier_class", n = 50) |>
   filter(mixture < 0.1) |>
   slice_min(mean)
 
-glmn_plain_alt_best <-
-  glmn_plain_alt_brier |>
+myopia_glmnet_alt_best <-
+  myopia_glmnet_alt_brier |>
   select(mixture, penalty, .config)
 
-glmn_plain_alt_fit <-
-  glmn_plain_wflow |>
-  finalize_workflow(glmn_plain_alt_best) |>
+myopia_glmnet_alt_fit <-
+  myopia_glmnet_res |>
+  extract_workflow() |>
+  finalize_workflow(myopia_glmnet_alt_best) |>
   fit(myopia_train)
 
-glmn_plain_alt_main <-
-  glmn_plain_alt_fit |>
+myopia_glmnet_alt_main <-
+  myopia_glmnet_alt_fit |>
   tidy() |>
   filter(estimate != 0 & !grepl("(_x_)|(Intercept)", term))
-glmn_plain_alt_int <-
-  glmn_plain_alt_fit |>
+myopia_glmnet_alt_int <-
+  myopia_glmnet_alt_fit |>
   tidy() |>
   filter(estimate != 0 & grepl("_x_", term))
 
 ###
 
-glmn_plain_best_mtr <- collect_metrics(glmn_plain_res) |>
-  inner_join(glmn_plain_alt_best |> select(.config), by = ".config")
-glmn_plain_best_pred <- collect_predictions(
-  glmn_plain_res,
-  parameters = glmn_plain_alt_best,
+myopia_glmnet_mtr <- collect_metrics(myopia_glmnet_res) |>
+  inner_join(myopia_glmnet_alt_best |> select(.config), by = ".config")
+myopia_glmnet_pred <- collect_predictions(
+  myopia_glmnet_res,
+  parameters = myopia_glmnet_alt_best,
   summarize = TRUE
 )
 
-glmn_plain_roc_curve <-
-  glmn_plain_best_pred |>
+myopia_glmnet_roc_curve <-
+  myopia_glmnet_pred |>
   roc_curve(class, .pred_yes)
 
 glmn_pr_roc_curve <-
-  glmn_plain_best_pred |>
+  myopia_glmnet_pred |>
   pr_curve(class, .pred_yes)
 
-glmn_plain_roc_default <- closest_point(glmn_plain_roc_curve)
-glmn_plain_pr_default <- closest_point(glmn_pr_roc_curve)
-glmn_plain_roc_sensitive <- closest_point(
-  glmn_plain_roc_curve,
+myopia_glmnet_roc_default <- closest_point(myopia_glmnet_roc_curve)
+myopia_glmnet_pr_default <- closest_point(glmn_pr_roc_curve)
+myopia_glmnet_roc_sensitive <- closest_point(
+  myopia_glmnet_roc_curve,
   "sensitivity",
   0.80
 )
 
-glmn_plain_ranges <-
-  glmn_plain_res |>
+myopia_glmnet_ranges <-
+  myopia_glmnet_res |>
   collect_metrics() |>
-  select(all_of(.get_tune_parameter_names(glmn_plain_res))) |>
+  select(all_of(.get_tune_parameter_names(myopia_glmnet_res))) |>
   map(range)
 
 glmn_brier_init <-
-  show_best(glmn_plain_res, metric = "brier_class") |>
+  show_best(myopia_glmnet_res, metric = "brier_class") |>
   slice(1) |>
   pluck("mean")
 
 glmn_brier_final <-
-  glmn_plain_best_mtr$mean[glmn_plain_best_mtr$.metric == "brier_class"]
+  myopia_glmnet_mtr$mean[myopia_glmnet_mtr$.metric == "brier_class"]
 
 glmn_brier_drop <- round(
   (glmn_brier_final - glmn_brier_init) / glmn_brier_init * 100,
@@ -569,170 +431,90 @@ glmn_brier_drop <- round(
 ```{r}
 #| label: myopia-mlp-plain
 #| include: false
-#| cache: true
 
-mlp_spec <-
-  mlp(
-    hidden_units = tune(),
-    penalty = tune(),
-    learn_rate = tune(),
-    epochs = 20,
-    activation = "relu"
-  ) |>
-  set_engine(
-    "brulee",
-    stop_iter = 5,
-    optimizer = "SGD",
-    verbose = FALSE,
-    batch_size = tune(),
-    momentum = tune()
-  ) |>
-  set_mode("classification")
+# Fit by R/model-mlp.R in aml4td/myopia
+results_load("myopia_mlp_res")
 
-mlp_rec <-
-  bare_rec |>
-  step_dummy(all_factor_predictors(), one_hot = TRUE) |>
-  step_zv(all_predictors()) |>
-  step_normalize(all_predictors())
-
-mlp_plain_wflow <- workflow(mlp_rec, mlp_spec)
-mlp_plain_param <-
-  mlp_plain_wflow |>
-  extract_parameter_set_dials() |>
-  update(
-    momentum = momentum(c(0.8, 0.99)),
-    hidden_units = hidden_units(c(2, 50)),
-    penalty = penalty(c(-10, -1)),
-    learn_rate = learn_rate(c(-4, -1))
-  )
-set.seed(820)
-mlp_plain_res <-
-  mlp_plain_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    param_info = mlp_plain_param,
-    grid = 5
-  )
-
-mlp_plain_best <- select_best(mlp_plain_res, metric = "brier_class")
-mlp_plain_best_mtr <- collect_metrics(mlp_plain_res) |>
-  inner_join(mlp_plain_best |> select(.config), by = ".config")
-mlp_plain_best_pred <- collect_predictions(
-  mlp_plain_res,
-  parameters = mlp_plain_best,
+myopia_mlp_best <- select_best(myopia_mlp_res, metric = "brier_class")
+myopia_mlp_mtr <- collect_metrics(myopia_mlp_res) |>
+  inner_join(myopia_mlp_best |> select(.config), by = ".config")
+myopia_mlp_pred <- collect_predictions(
+  myopia_mlp_res,
+  parameters = myopia_mlp_best,
   summarize = TRUE
 )
 
 mlp_roc_curve <-
-  mlp_plain_best_pred |>
+  myopia_mlp_pred |>
   roc_curve(class, .pred_yes)
 
-mlp_plain_default <- closest_point(mlp_roc_curve)
-mlp_plain_sensitive <- closest_point(mlp_roc_curve, "sensitivity", 0.95)
+myopia_mlp_default <- closest_point(mlp_roc_curve)
+myopia_mlp_sensitive <- closest_point(mlp_roc_curve, "sensitivity", 0.95)
 
-mlp_plain_ranges <-
-  mlp_plain_res |>
+myopia_mlp_ranges <-
+  myopia_mlp_res |>
   collect_metrics() |>
-  select(all_of(.get_tune_parameter_names(mlp_plain_res))) |>
+  select(all_of(.get_tune_parameter_names(myopia_mlp_res))) |>
   map(range)
 ```
 
 ```{r}
 #| label: myopia-lgb-plain
 #| include: false
-#| cache: true
 
-lgb_plain_spec <-
-  boost_tree(
-    tree_depth = tune(),
-    trees = tune(),
-    learn_rate = tune(),
-  ) |>
-  set_engine('lightgbm') |>
-  set_mode('classification')
+# Fit by R/model-lgb.R in aml4td/myopia
+results_load("myopia_lgb_res")
 
-lgb_plain_wflow <- workflow(class ~ ., lgb_plain_spec)
-
-set.seed(820)
-lgb_plain_res <-
-  lgb_plain_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    grid = 25
-  )
-
-lgb_plain_best <- select_best(lgb_plain_res, metric = "brier_class")
-lgb_plain_best_mtr <- collect_metrics(lgb_plain_res) |>
-  inner_join(lgb_plain_best |> select(.config), by = ".config")
-lgb_plain_best_pred <- collect_predictions(
-  lgb_plain_res,
-  parameters = lgb_plain_best,
+myopia_lgb_best <- select_best(myopia_lgb_res, metric = "brier_class")
+myopia_lgb_mtr <- collect_metrics(myopia_lgb_res) |>
+  inner_join(myopia_lgb_best |> select(.config), by = ".config")
+myopia_lgb_pred <- collect_predictions(
+  myopia_lgb_res,
+  parameters = myopia_lgb_best,
   summarize = TRUE
 )
 
 lgb_roc_curve <-
-  lgb_plain_best_pred |>
+  myopia_lgb_pred |>
   roc_curve(class, .pred_yes)
 
-lgb_plain_default <- closest_point(lgb_roc_curve)
-lgb_plain_sensitive <- closest_point(lgb_roc_curve, "sensitivity", 0.95)
+myopia_lgb_default <- closest_point(lgb_roc_curve)
+myopia_lgb_sensitive <- closest_point(lgb_roc_curve, "sensitivity", 0.95)
 
-lgb_plain_ranges <-
-  lgb_plain_res |>
+myopia_lgb_ranges <-
+  myopia_lgb_res |>
   collect_metrics() |>
-  select(all_of(.get_tune_parameter_names(lgb_plain_res))) |>
+  select(all_of(.get_tune_parameter_names(myopia_lgb_res))) |>
   map(range)
 ```
 
 ```{r}
 #| label: myopia-ranger-plain
 #| include: false
-#| cache: true
 
-rf_plain_spec <-
-  rand_forest(
-    trees = 2000,
-    min_n = tune(),
-    mtry = tune()
-  ) |>
-  set_mode("classification")
+# Fit by R/model-rf.R in aml4td/myopia
+results_load("myopia_rf_res")
 
-rf_plain_wflow <- workflow(class ~ ., rf_plain_spec)
-
-set.seed(820)
-rf_plain_res <-
-  rf_plain_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    grid = 25
-  )
-
-rf_plain_best <- select_best(rf_plain_res, metric = "brier_class")
-rf_plain_best_mtr <- collect_metrics(rf_plain_res) |>
-  inner_join(rf_plain_best |> select(.config), by = ".config")
-rf_plain_best_pred <- collect_predictions(
-  rf_plain_res,
-  parameters = rf_plain_best,
+myopia_rf_best <- select_best(myopia_rf_res, metric = "brier_class")
+myopia_rf_mtr <- collect_metrics(myopia_rf_res) |>
+  inner_join(myopia_rf_best |> select(.config), by = ".config")
+myopia_rf_pred <- collect_predictions(
+  myopia_rf_res,
+  parameters = myopia_rf_best,
   summarize = TRUE
 )
 
-rf_plain_roc_curve <-
-  rf_plain_best_pred |>
+myopia_rf_roc_curve <-
+  myopia_rf_pred |>
   roc_curve(class, .pred_yes)
 
-rf_plain_default <- closest_point(rf_plain_roc_curve)
-rf_plain_sensitive <- closest_point(rf_plain_roc_curve, "sensitivity", 0.95)
+myopia_rf_default <- closest_point(myopia_rf_roc_curve)
+myopia_rf_sensitive <- closest_point(myopia_rf_roc_curve, "sensitivity", 0.95)
 
-rf_plain_ranges <-
-  rf_plain_res |>
+myopia_rf_ranges <-
+  myopia_rf_res |>
   collect_metrics() |>
-  select(all_of(.get_tune_parameter_names(rf_plain_res))) |>
+  select(all_of(.get_tune_parameter_names(myopia_rf_res))) |>
   map(range)
 ```
 
@@ -827,55 +609,40 @@ xrf_max_prob <- xrf_plain_best_pred_ind |> pluck(".pred_yes") |> max()
 ```
 
 ```{r}
-#| label: reset-parallel
-#| include: false
-mirai::daemons(3)
-```
-
-```{r}
 #| label: myopia-icl
 #| include: false
-#| cache: true
 
-tab_icl_spec <- tabular_icl(mode = "classification")
-set.seed(820)
-tab_icl_plain_res <-
-  tab_icl_spec |>
-  fit_resamples(
-    class ~ .,
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_rs
-  )
+# Fit by R/model-tabicl.R in aml4td/myopia
+results_load("myopia_tabicl_res")
 
-tab_icl_plain_best_mtr <- collect_metrics(tab_icl_plain_res)
-tab_icl_plain_best_pred <- collect_predictions(
-  tab_icl_plain_res,
+myopia_tabicl_mtr <- collect_metrics(myopia_tabicl_res)
+myopia_tabicl_pred <- collect_predictions(
+  myopia_tabicl_res,
   summarize = TRUE
 )
 
 tab_icl_roc_curve <-
-  tab_icl_plain_best_pred |>
+  myopia_tabicl_pred |>
   roc_curve(class, .pred_yes)
 
-tab_icl_plain_default <- closest_point(tab_icl_roc_curve)
-tab_icl_plain_sensitive <- closest_point(tab_icl_roc_curve, "sensitivity", 0.95)
+myopia_tabicl_default <- closest_point(tab_icl_roc_curve)
+myopia_tabicl_sensitive <- closest_point(tab_icl_roc_curve, "sensitivity", 0.95)
 ```
 
-A set of five models was tested. First, a regularized logistic regression was used with glmnet penalties. The predictors included main effects and all two-factor interactions. Penalty values ranging from 10<sup>`r min(log10(glmn_plain_ranges$penalty))`</sup> to 10<sup>`r max(log10(glmn_plain_ranges$penalty))`</sup> were evaluated with four mixtures that ranged from `r min(glmn_plain_ranges$mixture* 100)`% to `r max(glmn_plain_ranges$mixture* 100)`% Lasso. A regular grid of `r nrow(glmn_plain_grid)` candidates was used to optimize these parameters^[We use the original implementation of the glmnet model, which features a capability where, for a specific mixture value, a single model fit contains results for multiple penalty values. For this reason, we can evaluate a regular grid with  `r nrow(glmn_plain_grid)` candidates with only `r vctrs::vec_unique_count(glmn_plain_grid$mixture)` model fits, one for each mixture value. A regular grid exploits this feature, but a space-filling design would nullify this advantage.].
+A set of five models was tested. First, a regularized logistic regression was used with glmnet penalties. The predictors included main effects and all two-factor interactions. Penalty values ranging from 10<sup>`r min(log10(myopia_glmnet_ranges$penalty))`</sup> to 10<sup>`r max(log10(myopia_glmnet_ranges$penalty))`</sup> were evaluated with four mixtures that ranged from `r min(myopia_glmnet_ranges$mixture* 100)`% to `r max(myopia_glmnet_ranges$mixture* 100)`% Lasso. A regular grid of `r nrow(myopia_glmnet_grid)` candidates was used to optimize these parameters^[We use the original implementation of the glmnet model, which features a capability where, for a specific mixture value, a single model fit contains results for multiple penalty values. For this reason, we can evaluate a regular grid with  `r nrow(myopia_glmnet_grid)` candidates with only `r vctrs::vec_unique_count(myopia_glmnet_grid$mixture)` model fits, one for each mixture value. A regular grid exploits this feature, but a space-filling design would nullify this advantage.].
 
 Single-layer neural networks were evaluated and were tuned over: 
 
 ::: {.columns}
 ::::: {.column width="50%"}
-- The number of hidden units (`r min(mlp_plain_ranges$hidden_units)` to `r max(mlp_plain_ranges$hidden_units)`). 
-- The L<sub>2</sub> penalty (10<sup>`r min(log10(mlp_plain_ranges$penalty))`</sup> to 10<sup>`r max(log10(mlp_plain_ranges$penalty))`</sup>).
-- The learning rate (10<sup>`r min(log10(mlp_plain_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(mlp_plain_ranges$learn_rate))`</sup>).
+- The number of hidden units (`r min(myopia_mlp_ranges$hidden_units)` to `r max(myopia_mlp_ranges$hidden_units)`). 
+- The L<sub>2</sub> penalty (10<sup>`r min(log10(myopia_mlp_ranges$penalty))`</sup> to 10<sup>`r max(log10(myopia_mlp_ranges$penalty))`</sup>).
+- The learning rate (10<sup>`r min(log10(myopia_mlp_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(myopia_mlp_ranges$learn_rate))`</sup>).
 :::::
 
 ::::: {.column width="50%"}
-- The batch size (`r min(mlp_plain_ranges$batch_size)` to `r max(mlp_plain_ranges$batch_size)` samples).
-- AdamW momentum (`r min(mlp_plain_ranges$momentum)` to `r max(mlp_plain_ranges$momentum)`).
+- The batch size (`r min(myopia_mlp_ranges$batch_size)` to `r max(myopia_mlp_ranges$batch_size)` samples).
+- AdamW momentum (`r min(myopia_mlp_ranges$momentum)` to `r max(myopia_mlp_ranges$momentum)`).
 :::::
 :::
 
@@ -885,20 +652,20 @@ Boosted trees (via light GBM) were also trained for up to 1,000 iterations with 
 
 ::: {.columns}
 ::::: {.column width="50%"}
-- Tree depth (`r min(lgb_plain_ranges$tree_depth)` to `r max(lgb_plain_ranges$tree_depth)` splits). 
-- Amount of data needed for further splitting (`r min(lgb_plain_ranges$min_n)` to `r max(lgb_plain_ranges$min_n)` samples).
+- Tree depth (`r min(myopia_lgb_ranges$tree_depth)` to `r max(myopia_lgb_ranges$tree_depth)` splits). 
+- Amount of data needed for further splitting (`r min(myopia_lgb_ranges$min_n)` to `r max(myopia_lgb_ranges$min_n)` samples).
 :::::
 
 ::::: {.column width="50%"}
-- The learning rate (10<sup>`r min(log10(lgb_plain_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(lgb_plain_ranges$learn_rate))`</sup>).
-- $m_{try}$ (`r min(lgb_plain_ranges$mtry)` to `r max(lgb_plain_ranges$mtry)` predictors).
+- The learning rate (10<sup>`r min(log10(myopia_lgb_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(myopia_lgb_ranges$learn_rate))`</sup>).
+- $m_{try}$ (`r min(myopia_lgb_ranges$mtry)` to `r max(myopia_lgb_ranges$mtry)` predictors).
 :::::
 :::
 
 Additionally, random forests with 2,000 classification trees were tuned over: 
 
-- Amount of data needed for further splitting (`r min(rf_plain_ranges$min_n)` to `r max(rf_plain_ranges$min_n)` samples).
-- $m_{try}$ (`r min(rf_plain_ranges$mtry)` to `r max(rf_plain_ranges$mtry)` predictors)..
+- Amount of data needed for further splitting (`r min(myopia_rf_ranges$min_n)` to `r max(myopia_rf_ranges$min_n)` samples).
+- $m_{try}$ (`r min(myopia_rf_ranges$mtry)` to `r max(myopia_rf_ranges$mtry)` predictors)..
 
 Finally, a RuleFit model was optimized over: 
 
@@ -928,19 +695,12 @@ Apart from the logistic regression, a space-filling design of 25 candidates was 
 #| out-width: 80%
 #| fig-cap: "Cross-validated Brier scores for different modeling approaches without adjustments for class imbalance. The dashed vertical lines indicate the highest-ranked candidate for each model."
 
-plain_res <- as_workflow_set(
-  Glmnet = glmn_plain_res,
-  MLP = mlp_plain_res,
-  Boosting = lgb_plain_res,
-  # rule_fit = xrf_plain_res,
-  TabICL = tab_icl_plain_res, 
-  `Random Forest` = rf_plain_res
-)
-
-save(plain_res, file = "~/tmp/plain_res.RData")
+# Created by R/compare-plain.R in aml4td/myopia
+results_load("myopia_plain_results")
+results_load("myopia_plain_compare")
 
 rank_plain <-
-  rank_results(plain_res, rank_metric = "brier_class") |>
+  rank_results(myopia_plain_results, rank_metric = "brier_class") |>
   filter(.metric == "brier_class")
 
 rank_plain_best <-
@@ -959,22 +719,14 @@ rank_plain_best <-
 #   labs(x = "Rank", y = "Brier Score", col = "Model") +
 #   theme(legend.position = "top")
 
-brier_mod <- perf_mod(
-  plain_res,
-  metric = "brier_class",
-  refresh = 0,
-  iter = 2000,
-  cores = 5,
-  chains = 5
-)
-compare_to_leader(brier_mod) |> autoplot() 
+autoplot(plain_compare_res)
 ```
 
 While the Rulefit and logistic regressions had the smallest Brier scores, their respective best candidates have issues. For the RuleFit model, the maximum estimated probability of a patient being myopic is ` round(xrf_max_prob * 100, 1)`% across all of the assessment sets. While the values are well-calibrated within the observed data range, this upper limit of probability is probably too small to be the final model. We would expect at least one of the held-out predictions to be closer to one when the patient is truly myopic. We also do not have a clear sense of how well-calibrated the predictions are when values are closer to one. 
 
-For the regularized logistic model, @fig-myopia-logistic illustrates the relationship between the tuning parameters and the Brier score. We can see that while the numerically best results are to use `r round(glmn_plain_best$mixture * 100, 0)`% Lasso regularization with a penalty of 10<sup>`r min(log10(glmn_plain_best$penalty))`</sup>, there are several other combinations with nearly equivalent metrics. The model fitted on the entire training set could have a maximum of `r max_num_terms` model coefficients (apart from the intercept) since there are `r num_pred` main effects and `r choose(num_pred, 2)` possible two-way interactions. However, the Lasso model can remove predictors, and the fitted model contains only `r nrow(glmn_plain_main)` main effect and `r nrow(glmn_plain_int)` interactions. For a model used purely for prediction, this is not a terrible situation. However, the lack of main effects is troubling since there are interaction terms in the model with no corresponding main effects. This is inconsistent with the heredity principle discussed in @sec-interactions-principles and suggests that these interactions are unlikely to be real. 
+For the regularized logistic model, @fig-myopia-logistic illustrates the relationship between the tuning parameters and the Brier score. We can see that while the numerically best results are to use `r round(myopia_glmnet_best$mixture * 100, 0)`% Lasso regularization with a penalty of 10<sup>`r min(log10(myopia_glmnet_best$penalty))`</sup>, there are several other combinations with nearly equivalent metrics. The model fitted on the entire training set could have a maximum of `r max_num_terms` model coefficients (apart from the intercept) since there are `r num_pred` main effects and `r choose(num_pred, 2)` possible two-way interactions. However, the Lasso model can remove predictors, and the fitted model contains only `r nrow(myopia_glmnet_main)` main effect and `r nrow(myopia_glmnet_int)` interactions. For a model used purely for prediction, this is not a terrible situation. However, the lack of main effects is troubling since there are interaction terms in the model with no corresponding main effects. This is inconsistent with the heredity principle discussed in @sec-interactions-principles and suggests that these interactions are unlikely to be real. 
 
-To sidestep this issue, we can choose a different tuning parameter candidate. If we use _no_ Lasso regularization, the model will contain all parameters, but regularizes some of them to be close to zero. This would ensure that all of the interaction terms have corresponding main effects in the model. Taking this approach, the penalty associated with the smallest Brier score is 10<sup>`r min(log10(glmn_plain_alt_best$penalty))`</sup>. For this model, the resampling estimate of the Brier score is `r signif(glmn_plain_alt_brier$mean, 3)`%, which is `r glmn_brier_drop` worse than the original choice, but still very good when compared to the other models. We'll use this candidate going forward. 
+To sidestep this issue, we can choose a different tuning parameter candidate. If we use _no_ Lasso regularization, the model will contain all parameters, but regularizes some of them to be close to zero. This would ensure that all of the interaction terms have corresponding main effects in the model. Taking this approach, the penalty associated with the smallest Brier score is 10<sup>`r min(log10(myopia_glmnet_alt_best$penalty))`</sup>. For this model, the resampling estimate of the Brier score is `r signif(myopia_glmnet_alt_brier$mean, 3)`%, which is `r glmn_brier_drop` worse than the original choice, but still very good when compared to the other models. We'll use this candidate going forward. 
 
 Additionally, @fig-myopia-logistic shows some diagnostics for the logistic regression. These plots are constructed by obtaining the assessment set predictions across the `r nrow(myopia_rs)` resamples. Note that since repeated cross-validation was used, each training set point has five replicates in the held-out data, totaling `r format(nrow(myopia_train) * nrow(myopia_rs), big.mark = ",")` rows across all resamples. To create the calibration and ROC curves, the five predictions for each training set point are averaged so that we have a set of `r nrow(myopia_train)` rows of predictions. Please note that these are approximate and may differ from the performance statistics generated by resampling. For example, @fig-myopia-logistic shows a single curve while the resampled ROC AUC is the average of `r nrow(myopia_rs)` ROC curves created with 10% of the training set. Despite this, the visualizations can help us characterize the quality of the fit and detect any significant issues in the predictions. 
 
@@ -987,31 +739,31 @@ Additionally, @fig-myopia-logistic shows some diagnostics for the logistic regre
 #| fig-cap: "Results of the logistic regression model optimization (without adjustments for the class imbalance). The top plot shows the performance profile for the two tuning parameters. Underneath are the calibration and ROC curves. The solid blue point on the ROC curve corresponds to the default cutoff. The pooled averaged holdout predictions were used to compute these visualizations."
 
 p <-
-  autoplot(glmn_plain_res, metric = "brier_class") +
+  autoplot(myopia_glmnet_res, metric = "brier_class") +
   theme(legend.position = "top") +
   labs(y = "Resampled Brier Score")
 
-glmn_plain_cal <-
-  glmn_plain_best_pred |>
+myopia_glmnet_cal <-
+  myopia_glmnet_pred |>
   cal_plot_windowed(class, .pred_yes, step_size = 0.05, window_size = 0.2) +
   labs(title = "Calibration Curve")
 
-glmn_plain_roc <-
-  autoplot(glmn_plain_roc_curve) +
+myopia_glmnet_roc <-
+  autoplot(myopia_glmnet_roc_curve) +
   geom_point(
-    data = glmn_plain_roc_default,
+    data = myopia_glmnet_roc_default,
     aes(x = 1 - specificity, y = sensitivity),
     cex = 4,
     col = "blue"
   ) +
   labs(title = "ROC Curve", y = "Sensitivity", x = "1 - Specificity")
 
-p / (glmn_plain_cal + glmn_plain_roc)
+p / (myopia_glmnet_cal + myopia_glmnet_roc)
 ```
 
 The calibration curve is not terrible; the lower range of the class probabilities is well-calibrated. The curve does deviate from the diagonal line when the probability midpoint on the x-axis is greater than about 30%. However, note from the shaded 90% confidence intervals that the variation around the curve is very large, largely due to the few samples with high probabilities of myopia. 
 
-The ROC curve is symmetric and fairly unremarkable. The visualization shows that the default 50% threshold for converting the probabilities to hard "yes/no" predictions is somewhat problematic. The sensitivity for this cutpoint is very poor (` round(glmn_plain_best_mtr$mean[xrf_plain_best_mtr$.metric == "sensitivity"] * 100, 1)`%) while the specificity is exquisite (` round(glmn_plain_best_mtr$mean[xrf_plain_best_mtr$.metric == "specificity"] * 100, 1)`%). This is fairly common for class imbalances. The model performs significantly better where the data are more abundant, and since most participants in the study are not myopic, high specificity is more easily achieved. 
+The ROC curve is symmetric and fairly unremarkable. The visualization shows that the default 50% threshold for converting the probabilities to hard "yes/no" predictions is somewhat problematic. The sensitivity for this cutpoint is very poor (` round(myopia_glmnet_mtr$mean[xrf_plain_best_mtr$.metric == "sensitivity"] * 100, 1)`%) while the specificity is exquisite (` round(myopia_glmnet_mtr$mean[xrf_plain_best_mtr$.metric == "specificity"] * 100, 1)`%). This is fairly common for class imbalances. The model performs significantly better where the data are more abundant, and since most participants in the study are not myopic, high specificity is more easily achieved. 
 
 We quantified performance for these models using a variety of methods. @tbl-plain-metrics shows several statistics for both hard and soft prediction types. When assessing class probability estimates, the Brier scores for each model are all acceptably low, and most areas under the ROC curves have objectively large values. The areas under the precision-recall curves are mediocre, with the largest possible value being 1.0 and the worst value is `r signif(mean(myopia_train$class == "yes"), digits = 3)`. 
 
@@ -1038,22 +790,22 @@ mtr_labs <- c(
 
 plain_metric_table <-
   bind_rows(
-    glmn_plain_best_mtr |>
+    myopia_glmnet_mtr |>
       select(Metric = .metric, Estimate = mean) |>
       mutate(Model = "Logistic (glmnet)"),
-    mlp_plain_best_mtr |>
+    myopia_mlp_mtr |>
       select(Metric = .metric, Estimate = mean) |>
       mutate(Model = "Neural Network"),
-    rf_plain_best_mtr |>
+    myopia_rf_mtr |>
       select(Metric = .metric, Estimate = mean) |>
       mutate(Model = "Random Forest"),
     # xrf_plain_best_mtr |>
     #   select(Metric = .metric, Estimate = mean) |>
     #   mutate(Model = "RuleFit"),
-    tab_icl_plain_best_mtr |>
+    myopia_tabicl_mtr |>
       select(Metric = .metric, Estimate = mean) |>
       mutate(Model = "TabICL"),
-    lgb_plain_best_mtr |>
+    myopia_lgb_mtr |>
       select(Metric = .metric, Estimate = mean) |>
       mutate(Model = "Boosted Tree")
   ) |>
@@ -1116,39 +868,20 @@ To choose the threshold using a custom cost metric (the first option in the list
 ```{r}
 #| label: myopia-glmnet-threshold
 #| include: false
-#| cache: true
 
-thresholds <- seq(0.0, 0.40, by = 0.02)[-1]
+# Tuned by R/model-glmnet-threshold.R in aml4td/myopia
+results_load("myopia_glmnet_threshold_res")
 
-glmn_tlr <-
-  tailor() |>
-  adjust_probability_threshold(threshold = tune())
+thresholds <-
+  myopia_glmnet_threshold_res |>
+  collect_metrics() |>
+  distinct(threshold) |>
+  pull(threshold)
 
-# Using a single penalty causes an error. We'll use two and pick the appropriate
-# value afterwards
-
-glmn_plain_mod_spec <-
-  logistic_reg(penalty = tune(), mixture = !!glmn_plain_alt_best$mixture) |>
-  set_engine("glmnet", path_values = !!path)
-
-glmn_thr_wflow <- workflow(glmn_rec, glmn_plain_mod_spec, glmn_tlr)
-
-glmn_thr_res <-
-  glmn_thr_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    grid = crossing(
-      penalty = c(0.001, glmn_plain_alt_best$penalty),
-      threshold = thresholds
-    )
-  )
-
-glmn_thr_pred <-
-  glmn_thr_res |>
+myopia_glmnet_threshold_pred <-
+  myopia_glmnet_threshold_res |>
   collect_predictions(summarize = FALSE) |>
-  filter(penalty == glmn_plain_alt_best$penalty)
+  filter(penalty == myopia_glmnet_alt_best$penalty)
 ```
 
 ```{r}
@@ -1163,7 +896,7 @@ costs <- c(2, 5, 10, 15)
 
 for (i in seq_along(costs)) {
   tmp <-
-    glmn_thr_pred |>
+    myopia_glmnet_threshold_pred |>
     mutate(
       cost_val = costs[i],
       .pred_class = if_else(.pred_yes >= threshold, "yes", "no"),
@@ -1235,10 +968,10 @@ Note that there are a few options when we treat the threshold as a tuning parame
 #| fig-height: 4.7
 #| fig-cap: "Two approaches for optimizing the probability threshold via the ROC curve. Both curves use the regularized logistic regression's resampling results."
 
-glmn_thr_roc <-
-  glmn_thr_res |>
+myopia_glmnet_threshold_roc <-
+  myopia_glmnet_threshold_res |>
   collect_metrics(type = "wide") |>
-  filter(penalty == glmn_plain_alt_best$penalty) |>
+  filter(penalty == myopia_glmnet_alt_best$penalty) |>
   select(threshold, sensitivity, specificity) |>
   bind_rows(
     tribble(
@@ -1249,7 +982,7 @@ glmn_thr_roc <-
   )
 
 roc_tradeoff <-
-  glmn_thr_roc |>
+  myopia_glmnet_threshold_roc |>
   filter(specificity >= 0.8) |>
   slice_max(sensitivity) |>
   mutate(
@@ -1262,10 +995,10 @@ roc_tradeoff <-
         ((specificity) * (1 - prevalence)))
   )
 
-glmn_thr_roc |>
+myopia_glmnet_threshold_roc |>
   mutate(Method = "Threshold Tuning") |>
   bind_rows(
-    glmn_plain_roc_curve |>
+    myopia_glmnet_roc_curve |>
       select(.threshold, sensitivity, specificity) |>
       mutate(Method = "post hoc Pooling")
   ) |>
@@ -1277,7 +1010,7 @@ glmn_thr_roc |>
   scale_color_manual(values = c("#8785B2FF", "#DABD61FF"))
 ```
 
-For the logistic regression model, @fig-myopia-two-roc shows the ROC curves for both schemes. The curves significantly overlap for these data. Note that the curve associated with a second-stage grid contains `r nrow(glmn_thr_roc) - 2` unique points since it is based on the values used in our second-stage grid. The curve for the _post hoc_ pooling method has `r nrow(glmn_plain_roc_curve) - 2` points, which represents how many unique predicted probabilities are contained in the _post hoc_ data pool. 
+For the logistic regression model, @fig-myopia-two-roc shows the ROC curves for both schemes. The curves significantly overlap for these data. Note that the curve associated with a second-stage grid contains `r nrow(myopia_glmnet_threshold_roc) - 2` unique points since it is based on the values used in our second-stage grid. The curve for the _post hoc_ pooling method has `r nrow(myopia_glmnet_roc_curve) - 2` points, which represents how many unique predicted probabilities are contained in the _post hoc_ data pool. 
 
 Using either method for composing the ROC tool provides us with a tool to make trade-offs between sensitivity and specificity. For example, if we want to maximize sensitivity on the condition that specificity is at least 80%, the curve produced by threshold tuning indicates that the cutoff should be `r round(roc_tradeoff$threshold * 100, 1)`%. The estimated statistics associated with this value are a sensitivity of `r round(roc_tradeoff$sensitivity * 100, 1)`% and a specificity of `r round(roc_tradeoff$specificity * 100, 1)`%. 
 
@@ -1332,24 +1065,8 @@ myopia_down_formatted <-
   prep() |>
   bake(new_data = NULL)
 
-set.seed(616)
-myopia_down_smol_formatted <-
-  recipe(class ~ ., data = myopia_smol_formatted) |>
-  step_downsample(class) |>
-  prep() |>
-  bake(new_data = NULL)
-
-fda_down_fit <- discrim_flexible(prod_degree = 2) |>
-  fit(class ~ ., data = myopia_down_smol_formatted)
-fda_down_pred <- augment(fda_down_fit, new_data = smol_grid)
-fda_down_capture <-
-  augment(fda_down_fit, new_data = myopia_smol_formatted) |>
-  filter(.pred_yes >= 0.5 & class == "yes") |>
-  nrow()
-
-load(url(
-  "https://raw.githubusercontent.com/aml4td/website/main/RData/imbalanced_sampled.RData"
-))
+# Created by R/demo-sampled.R in aml4td/myopia; the app below uses the same file
+results_load("myopia_sampled")
 ```
 
 This approach is straightforward: every class with more data than the minority class is randomly sampled, ensuring that all classes have the same number of training set points. The minority class stays the same. For our myopia data, the majority class is randomly reduced from `r sum(myopia_train$class == "no")` to `r sum(myopia_down_formatted$class == "no")` patients. @fig-myopia-subsampling show examples for the two predictor subset including how the FDA fit changes with the reduced data set. The same class boundary is shown within each of the facets. We can see that the boundary is slightly more simplistic than @fig-myopia-fda but has shifted to the right, capturing more events with the default 50% cutoff (at the expense of increased false positives). 
@@ -1401,7 +1118,7 @@ ui <- page_fillable(
 
 server <- function(input, output) {
   load(url(
-    "https://raw.githubusercontent.com/aml4td/website/main/RData/imbalanced_sampled.RData"
+    "https://raw.githubusercontent.com/aml4td/myopia/main/results/myopia_sampled.RData"
   ))
 
   xrng <- range(imbalanced_sampled$spherical_equivalent_refraction)
@@ -1491,68 +1208,6 @@ The effect of a few sampling and synthesis techniques on two of the predictors i
 :::
 
 Besides rebalancing, the advantage of downsampling is that models can be trained faster. The downside is that important information might be lost in the majority class(es) due to random sampling. We are diminishing the influence of the majority class and creating a smaller training set. Another effect of this is that our models will tend to be more simplistic, as the reduced data cannot support excessive complexity. 
-
-```{r}
-#| label: myopia-ridge
-#| include: false
-
-glmn_ridge_spec <-
-  logistic_reg(penalty = tune(), mixture = 0) |>
-  set_engine("glmnet", path_values = !!path)
-
-glmn_ridge_wflow <- workflow(glmn_rec, glmn_ridge_spec)
-
-glmn_ridge_grid <- tibble(penalty = path)
-```
-
-```{r}
-#| label: myopia-sampling
-#| include: false
-#| cache: true
-
-sampling_rec_list <-
-  list(
-    Downsample = down_rec,
-    SMOTE = smote_rec,
-    ROSE = rose_rec,
-    `Near Miss` = nm_rec
-  )
-
-sampling_glmn_rec_list <-
-  list(
-    Downsample = down_glmn_rec,
-    SMOTE = smote_glmn_rec,
-    ROSE = rose_glmn_rec,
-    `Near Miss` = nm_glmn_rec
-  )
-
-lgb_plain_grid <-
-  lgb_plain_spec |>
-  extract_parameter_set_dials() |>
-  update(mtry = mtry(c(1, 17))) |>
-  grid_space_filling(size = 25)
-
-sampling_set <-
-  bind_rows(
-    workflow_set(
-      preproc = sampling_glmn_rec_list,
-      model = list(glmn = glmn_ridge_spec)
-    ) |>
-      option_add(grid = glmn_ridge_grid),
-    workflow_set(
-      preproc = sampling_rec_list,
-      model = list(lgb = lgb_plain_spec)
-    ) |>
-      option_add(grid = lgb_plain_grid)
-  ) |>
-  workflow_map(
-    resamples = myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    seed = 837,
-    verbose = TRUE
-  )
-```
 
 #### Upsamping {#sec-upsampling}
 
@@ -2165,7 +1820,7 @@ Tomek Links [@ivan1976two] is a filtering method that is the opposite of NearMis
 
 An easy example from @fig-near-miss is the closeness of samples #4 and #9. They are extremely close to one another, yet in different classes; this consitutes a Tomek Link. A counter-example is sample #3; its neighbor is #9, but the converse is not true since #9 and #4 are neighbors. For this data set, only samples `r tomek_sel` are _not_ Tomek Links and these are retained. 
 
-When applied to the myopia data, the number of myopic samples is reduced from `r sum(myopia_train$class == "yes")` to `r tomek_myopia$n[tomek_myopia$class == "yes"]` and the number of non-myopic rows in the training set drops from `r sum(myopia_train$class == "no")` to `r tomek_myopia$n[tomek_myopia$class == "no"]`. While the reduction in events might compromise the model's effectiveness, @fig-myopia-subsampling shows that the FDA class boundaries produced with the entire data set and the reduced version are extremely similar. 
+When applied to the myopia data, we used an implementation that only removes the majority class member of each link. All `r tomek_myopia$n[tomek_myopia$class == "yes"]` myopic samples are retained, and the number of non-myopic rows in the training set drops from `r sum(myopia_train$class == "no")` to `r tomek_myopia$n[tomek_myopia$class == "no"]`. Even this small reduction has an effect on the class boundary: for the FDA models in @fig-myopia-subsampling, `r imbalanced_hits["Tomek"]` of the events are correctly identified with the reduced version of the data, compared to `r imbalanced_hits["Original"]` with the entire training set. 
 
 Another potential downside to removing Tomek Links is increased instability. Using a single nearest-neighbor approach yields high variance, since small changes in the data can lead to substantially different solutions. That added variance in the training set might be passed along to the classifier. 
 
@@ -2181,8 +1836,11 @@ The top panel of @fig-myopia-sampling shows the model configuration statistics f
 #| label: sampling-metrics
 #| include: false
 
-sampling_mtr <-
-  sampling_set |>
+# Tuned by R/model-sampling.R in aml4td/myopia
+results_load("myopia_sampling_res_set")
+
+myopia_sampling_mtr <-
+  myopia_sampling_res_set |>
   collect_metrics() |>
   select(-.estimator, -n, -std_err, -preproc) |>
   mutate(
@@ -2210,7 +1868,7 @@ sampling_mtr <-
 #| fig-cap: "Cross-validated statistics for the subsampling and synthesis methods. The top panel shows an ROC-like visualization with sensitivity and 1 - specificity. The bottom panel relates sensitivity ot the Brier Score."
 
 sampling_sens_spec <-
-  sampling_mtr |>
+  myopia_sampling_mtr |>
   ggplot(aes(1 - specificity, sensitivity, col = model, pch = model)) +
   geom_abline(lty = 3) +
   geom_point(cex = 2, alpha = 2 / 3) +
@@ -2222,7 +1880,7 @@ sampling_sens_spec <-
   scale_color_manual(values = c("#EF7C12FF", "#172869FF"))
 
 sampling_sens_brier <-
-  sampling_mtr |>
+  myopia_sampling_mtr |>
   ggplot(aes(sensitivity, brier_class, col = model, pch = model)) +
   geom_point(cex = 2, alpha = 2 / 3, show.legend = FALSE) +
   facet_wrap(~model) +
@@ -2243,98 +1901,9 @@ It is worth noting that we could also optimize the threshold to further fine-tun
 ```{r}
 #| label: sampling-comparisons
 #| include: false
-#| cache: true
 
-glmn_plain_pred <-
-  glmn_thr_res |>
-  collect_predictions(summarize = TRUE) |>
-  filter(
-    penalty == glmn_plain_alt_best$penalty &
-      threshold == roc_tradeoff$threshold
-  ) |>
-  select(.row, plain = .pred_yes) |>
-  mutate(model = "Logistic Regression")
-
-plain_pred <-
-  bind_rows(
-    glmn_plain_pred,
-    lgb_plain_best_pred |>
-      select(.row, plain = .pred_yes) |>
-      mutate(model = "Boosted Tree")
-  )
-
-best_sampling <-
-  sampling_mtr |>
-  slice_max(roc_auc, by = c(sampling, model), with_ties = FALSE) |>
-  select(wflow_id, .config, model, sampling, roc_auc)
-
-sampling_pred <- NULL
-for (i in seq_along(best_sampling$wflow_id)) {
-  tmp_preds <-
-    sampling_set |>
-    extract_workflow_set_result(id = best_sampling$wflow_id[i]) |>
-    collect_predictions(summarize = TRUE) |>
-    filter(.config == best_sampling$.config[i]) |>
-    select(class, .pred_yes, .row) |>
-    mutate(
-      model = best_sampling$model[i],
-      sampling = best_sampling$sampling[i]
-    )
-
-  sampling_pred <- bind_rows(sampling_pred, tmp_preds)
-}
-
-sampling_pred <-
-  sampling_pred |>
-  pivot_wider(
-    id_cols = c(class, .row, model),
-    names_from = sampling,
-    values_from = .pred_yes
-  )
-
-plain_sampling_pred <-
-  sampling_pred |>
-  full_join(plain_pred, by = c(".row", "model"))
-
-# ------------------------------------------------------------------------------
-
-sampling_roc_auc <- function(split) {
-  grps <- c("Downsample", "SMOTE", "ROSE", "Near Miss")
-  rocs <- rep(NA, length(grps))
-  dat <- analysis(split) |> dplyr::select(-.row)
-  plain_roc <- dat |> roc_auc(class, plain) |> pluck(".estimate")
-  for (j in seq_along(grps)) {
-    rocs[j] <- roc_auc_vec(dat$class, dat[[grps[j]]])
-  }
-  tibble(term = grps, estimate = plain_roc - rocs)
-}
-
-set.seed(518)
-sampling_glmn_roc_reps <-
-  plain_sampling_pred |>
-  filter(model == "Logistic Regression") |>
-  bootstraps(times = 2000) |>
-  mutate(stats = map(splits, sampling_roc_auc)) |>
-  int_pctl(stats, alpha = 0.1) |>
-  mutate(model = "Logistic Regression")
-
-set.seed(518)
-sampling_lgb_roc_reps <-
-  plain_sampling_pred |>
-  filter(model == "Boosted Tree") |>
-  bootstraps(times = 2000) |>
-  mutate(stats = map(splits, sampling_roc_auc)) |>
-  int_pctl(stats, alpha = 0.1) |>
-  mutate(model = "Boosted Tree")
-
-sampling_roc_reps <-
-  bind_rows(
-    sampling_glmn_roc_reps,
-    sampling_lgb_roc_reps
-  ) |>
-  mutate(
-    model = factor(model, levels = c("Logistic Regression", "Boosted Tree"))
-  )
+# Created by R/compare-sampling.R in aml4td/myopia
+results_load("myopia_sampling_compare")
 
 glmn_samp_roc_rng <- range(best_sampling$roc_auc[
   best_sampling$model == "Logistic Regression"
@@ -2471,29 +2040,6 @@ If your problem has a well-known cost structure, likely expressed in units of cu
 
 To visualize an example, @fig-myopia-cost-fda shows the same data as @fig-myopia-fda, but in this case, case weights were used so that the myopic data (in red) had a 15-fold larger impact on the objective function than the non-myopic children. The same FDA model was trained on the data, but it used the case weights. The result is a class boundary that bends more in the middle, allowing it to encompass a greater portion of the minority class than the original fit. 
 
-```{r}
-#| label: myopia-cost-fda
-#| include: false
-
-myopia_smol_wts_formatted <-
-  myopia_smol_formatted |>
-  mutate(
-    cls_wts = if_else(class == "yes", 15.0, 1.0),
-    cls_wts = importance_weights(cls_wts)
-  )
-
-fda_wts_wflow <-
-  workflow(class ~ ., discrim_flexible(prod_degree = 2)) |>
-  add_case_weights(cls_wts)
-
-fda_cost_fit <- fit(fda_wts_wflow, data = myopia_smol_wts_formatted)
-fda_cost_pred <- augment(fda_cost_fit, new_data = smol_grid)
-fda_cost_capture <-
-  augment(fda_cost_fit, new_data = myopia_smol_formatted) |>
-  filter(.pred_yes >= 0.5 & class == "yes") |>
-  nrow()
-```
-
 ::: {#fig-myopia-cost-fda}
 ```{r}
 #| label: myopia-cost-grid
@@ -2542,96 +2088,43 @@ To demonstrate with the full myopia training set, boosted trees and regularized 
 ```{r}
 #| label: myopia-lgb-cls-wts
 #| include: false
-#| cache: true
 
-lgb_cost_spec <-
-  boost_tree(
-    trees = 1000,
-    tree_depth = tune(),
-    min_n = tune(),
-    mtry = tune(),
-    learn_rate = tune(),
-    stop_iter = 5
-  ) |>
-  set_mode("classification") |>
-  set_engine("lightgbm", scale_pos_weight = tune())
-
-lgb_cost_wflow <- workflow(class ~ ., lgb_cost_spec)
-
-lgb_cost_grid <-
-  lgb_plain_grid |>
-  crossing(scale_pos_weight = 2^(-10:0))
-
-set.seed(820)
-lgb_cost_res <-
-  lgb_cost_wflow |>
-  tune_grid(
-    myopia_rs,
-    metrics = cls_mtr,
-    control = ctrl_grid,
-    grid = lgb_cost_grid
-  )
+# Tuned by R/model-lgb-cost.R in aml4td/myopia
+results_load("myopia_lgb_cost_res")
 ```
 
 ```{r}
 #| label: myopia-glmn-cls-wts
 #| include: false
-#| cache: true
 
-all_wts <- 2^(seq(0, 4, by = 0.5))
-all_glmn_wts <- vector(mode = "list", length = length(all_wts))
-
-for (i in seq_along(all_wts)) {
-  myopia_wts_train <-
-    myopia_train |>
-    mutate(
-      cls_wts = if_else(class == "yes", all_wts[i], 1.0),
-      cls_wts = importance_weights(cls_wts)
-    )
-
-  set.seed(538)
-  myopia_wts_rs <- vfold_cv(myopia_wts_train, repeats = 5)
-
-  glmn_wts_wflow <-
-    workflow(class ~ ., glmn_ridge_spec) |>
-    add_case_weights(cls_wts)
-
-  all_glmn_wts[[i]] <-
-    glmn_wts_wflow |>
-    tune_grid(
-      myopia_wts_rs,
-      metrics = cls_mtr,
-      control = ctrl_grid,
-      grid = glmn_ridge_grid
-    )
-}
+# Tuned by R/model-glmnet-cost.R in aml4td/myopia. There is one set of tuning
+# results for each class weight.
+results_load("myopia_glmnet_cost_res")
 ```
 
 ```{r}
 #| label: cost-metrics
 #| include: false
 
-lgb_cost_mtr <-
-  lgb_cost_res |>
+myopia_lgb_cost_mtr <-
+  myopia_lgb_cost_res |>
   collect_metrics(type = "wide") |>
   mutate(class_weight = 1 / scale_pos_weight)
 
-glmn_wts_mtr <-
-  all_glmn_wts |>
-  map2_dfr(
-    all_wts,
-    ~ collect_metrics(.x, type = "wide") |>
-      mutate(class_weight = .y)
-  )
+myopia_glmnet_cost_mtr <-
+  myopia_glmnet_cost_res |>
+  mutate(metrics = map(result, ~ collect_metrics(.x, type = "wide"))) |>
+  select(class_weight, metrics) |>
+  unnest(metrics)
 
 cost_mtr <-
   bind_rows(
-    lgb_cost_mtr |>
+    myopia_lgb_cost_mtr |>
       select(.config, sensitivity, specificity, brier_class, class_weight) |>
       mutate(
         Model = "Boosted Tree"
       ),
-    glmn_wts_mtr |>
+    myopia_glmnet_cost_mtr |>
       select(.config, sensitivity, specificity, brier_class, class_weight) |>
       mutate(Model = "Logistic Regression")
   )
