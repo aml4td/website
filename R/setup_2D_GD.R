@@ -61,6 +61,22 @@ long_grid <-
 
 z_mat <- outer(x_seq, y_seq, fn)
 
+# The search paths never go below y = -0.25 or to the left of the starting
+# point at x = 2, so the path plots use their own grid that leaves out those
+# parts of the surface. The full grid above is still needed for the stationary
+# points.
+path_x_min <- 1.5
+path_y_min <- -0.25
+path_x_seq <- seq(path_x_min, 10, length.out = 200)
+path_y_seq <- seq(path_y_min, 1, length.out = 200)
+
+path_grid <-
+  crossing(
+    x = path_x_seq,
+    y = path_y_seq
+  ) |>
+  mutate(res = map2_dbl(x, y, fn))
+
 grid_bst <-
   loss_grid |>
   slice_min(res) |>
@@ -84,9 +100,9 @@ stationary <-
 base_sgd_plot <- function(dat, title = "SGD") {
   dat |>
     ggplot(aes(x, y)) +
-    geom_tile(data = loss_grid, aes(fill = res), show.legend = FALSE) +
+    geom_tile(data = path_grid, aes(fill = res), show.legend = FALSE) +
     geom_contour(
-      data = loss_grid,
+      data = path_grid,
       aes(z = res),
       bins = 10,
       alpha = 1 / 4,
@@ -102,7 +118,8 @@ base_sgd_plot <- function(dat, title = "SGD") {
     geom_point(data = grid_bst, cex = 2, pch = 1, col = "grey50") +
     scale_fill_gradient(low = "white", high = "grey50") +
     scale_color_brewer(palette = "Dark2") +
-    coord_fixed(ratio = 5) +
+    # ratio = x range / y range of path_grid, which keeps the panels square
+    coord_fixed(ratio = (10 - path_x_min) / (1 - path_y_min)) +
     labs(
       title = title,
       x = expression(theta[1]),
@@ -155,46 +172,6 @@ basic <- function(prm, iter = 500, rate = 0.1, sched = "constant", ...) {
     as_tibble() |>
     drop_na() %>%
     mutate(schedule = sched, epoch = row_number() - 1)
-}
-
-adagrad <- function(prm, iter = 500, rate = 0.1, sched = "constant", ...) {
-  eps <- 0.0001
-
-  .prm <- matrix(NA_real_, ncol = 2, nrow = iter + 1)
-  .prm[1, ] <- prm
-
-  .loss <- rep(NA_real_, iter + 1)
-  .loss[1] <- fn_p(prm)
-  grd <- deriv_1(prm)
-  grd_run <- rep(0, 2)
-
-  .rate <- rate
-  for (i in 1:iter) {
-    if (prm[1] < 0 | prm[1] > 10 | prm[2] > 1 | prm[2] < -1) {
-      break()
-    }
-
-    if (sched == "step") {
-      .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "cyclic") {
-      .rate <- brulee::schedule_cyclic(i, ...)
-    } else if (sched == "decay") {
-      .rate <- brulee::schedule_decay_time(i, ...)
-    }
-
-    grd_run <- grd_run + grd^2
-    .update <- grd / (eps + sqrt(grd_run))
-    prm <- prm - .rate * .update
-    .prm[i + 1, ] <- prm
-    .loss[i + 1] <- fn_p(prm)
-    if (is_conv(.loss, i, 1e-6)) {
-      break()
-    }
-  }
-
-  prm_df <- .prm
-  colnames(prm_df) <- c("x", "y")
-  prm_df |> as_tibble() |> drop_na() %>% mutate(schedule = sched)
 }
 
 adadelta <- function(
@@ -332,8 +309,8 @@ adam <- function(
     mo <- momentum_decay * mo + (1 - momentum_decay) * grad
     vel <- velocity_decay * vel + (1 - velocity_decay) * grad^2
 
-    mo_est <- mo / (1 - momentum_decay^(i + 1))
-    vel_est <- vel / (1 - velocity_decay^(i + 1))
+    mo_est <- mo / (1 - momentum_decay^i)
+    vel_est <- vel / (1 - velocity_decay^i)
 
     prm <- prm - .rate / (sqrt(vel_est) + eps) * mo_est
     .prm[i + 1, ] <- prm
@@ -415,7 +392,7 @@ adagrad <- function(
 
     if (sched == "step") {
       .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "constant") {
+    } else if (sched == "cyclic") {
       .rate <- brulee::schedule_cyclic(i, ...)
     } else if (sched == "decay") {
       .rate <- brulee::schedule_decay_time(i, ...)
@@ -448,7 +425,7 @@ rms_prop_nesterov <- function(
   sched = "constant",
   ...
 ) {
-  eps <- 1e-0
+  eps <- 1e-08
   .prm <- matrix(NA_real_, ncol = 2, nrow = iter + 1)
   .prm[1, ] <- prm
 
@@ -465,16 +442,18 @@ rms_prop_nesterov <- function(
 
     if (sched == "step") {
       .rate <- brulee::schedule_step(i, ...)
-    } else if (sched == "constant") {
+    } else if (sched == "cyclic") {
       .rate <- brulee::schedule_cyclic(i, ...)
     } else if (sched == "decay") {
       .rate <- brulee::schedule_decay_time(i, ...)
     }
 
-    prm_step <- prm - momentum * delta
+    # delta already points downhill, so the look-ahead adds it
+    prm_step <- prm + momentum * delta
     grad <- deriv_1(prm_step)
     running <- decay * running + (1 - decay) * grad^2
-    prm <- prm + (momentum * delta) - (rate / sqrt(running + eps) * grad)
+    delta <- (momentum * delta) - (.rate / sqrt(running + eps) * grad)
+    prm <- prm + delta
     .prm[i + 1, ] <- prm
     .loss[i + 1] <- fn_p(prm)
     if (is_conv(.loss, i, 1e-6)) {
@@ -662,6 +641,7 @@ adagrad_res <-
 rms_prop_saddle_constant <-
   rms_prop_nesterov(
     point_saddle,
+    rate = 0.01,
     sched = "constant"
   ) |>
   mutate(start = "mid", rate = 0.001)
@@ -669,6 +649,7 @@ rms_prop_saddle_constant <-
 rms_prop_corner_constant <-
   rms_prop_nesterov(
     point_corner,
+    rate = 0.01,
     sched = "constant"
   ) |>
   mutate(start = "corner")

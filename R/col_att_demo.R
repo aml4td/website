@@ -12,6 +12,10 @@
 #     -> flatten attended embeddings (4 * m)
 #     -> nn_linear(4 * m, 1)                              (logit)
 #
+# There is a single logit (converted to a probability with a sigmoid), no
+# batch normalization, and one attention head. The chapter's description of
+# the model should match this list.
+#
 # The column-attention block expands each scalar hidden unit h[j] into an
 # m-dimensional embedding e_j, then runs standard self-attention over the 4
 # "column tokens". It returns:
@@ -398,9 +402,20 @@ grid <- expand.grid(
 ) |> 
   as_tibble()
 
-three_locations <- matrix(c(2, 1 / 2, 0, 1.25, -2, -2), ncol = 2, byrow = TRUE)
-colnames(three_locations) <- LETTERS[1:2]
-location_df <- as_tibble(three_locations) 
+# Landmarks for the chapter's discussion. Each sits inside the training data
+# and in a region with a different attention pattern. They are numbered from
+# left to right along predictor A:
+#   1. where attended embeddings 1 and 3 are blends of hidden units 1 and 3
+#   2. the bulk of the data, where the blend is close to uniform
+#   3. close to landmark 2, but where hidden unit 2 mostly attends to itself
+#   4. where hidden unit 4 mostly attends to itself
+landmark_locations <- matrix(
+  c(-1.8, -0.9, -0.8, -1.0, 0.3, -1.0, 1.1, 2.0),
+  ncol = 2,
+  byrow = TRUE
+)
+colnames(landmark_locations) <- LETTERS[1:2]
+location_df <- as_tibble(landmark_locations)
 grid <- bind_rows(location_df, grid)
 
 # Convert to a (G, 2) float tensor where G = grid_n^2.
@@ -535,7 +550,39 @@ stopifnot(all(abs(attn_row_sums - 1) < 1e-5))
 
 # ---- 8. Save artifacts ------------------------------------------------------
 
-save(col_att_grid, file = "RData/col_att_demo.RData")
+# The chapter quotes these values in its text. Saving them with the grid keeps
+# the prose in sync with whatever was actually run here.
+#
+# The singular values of W_V are kept because the chapter notes that the two
+# coordinates of each attended embedding are nearly proportional. That happens
+# when W_V is close to rank one (one singular value near zero).
+#   $weight on an nn_linear is its (m, m) parameter matrix.
+#   as.matrix() converts the tensor to a base R matrix so svd() can use it.
+value_weights <- as.matrix(model$attn_block$W_V$weight$detach()$cpu())
+
+# p$shape is the dimension vector of a parameter tensor, so prod() is its
+# number of elements.
+num_parameters <- sum(
+  vapply(model$parameters, function(p) prod(p$shape), numeric(1))
+)
+
+# The landmarks are the first rows of col_att_grid; num_landmarks tells the
+# chapter how many rows to split off.
+col_att_settings <- list(
+  n_hidden = n_hidden,
+  embedding_dim = embedding_dim,
+  batch_size = batch_size,
+  learn_rate = learn_rate,
+  weight_decay = weight_decay,
+  stop_iter = stop_iter,
+  best_epoch = best_epoch,
+  epochs_run = nrow(all_val_loss),
+  num_parameters = num_parameters,
+  num_landmarks = nrow(landmark_locations),
+  value_singular_values = svd(value_weights)$d
+)
+
+save(col_att_grid, col_att_settings, file = "RData/col_att_demo.RData")
 
 # state_dict() returns an OrderedDict-like list of parameter tensors. Saving
 # the state dict (not the whole module) is the recommended idiom -- it's
