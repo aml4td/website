@@ -780,7 +780,7 @@ myopia_rbe_profile / (myopia_rbe_cal + myopia_rbe_roc)
 
 The calibration curve is fairly good fo the majority of the probability range. The curve deviates from the diagonal line for some of the largest probabilities, most notably at the extreme upper end. However, the shaded 90% confidence intervals show that variation around the curve is very large there, largely due to the few samples with high probabilities of myopia. 
 
-The ROC curve is fairly unremarkable. The visualization shows that the default 50% threshold for converting the probabilities to hard "yes/no" predictions is somewhat problematic. The sensitivity at this cutpoint is very poor (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "sensitivity"] * 100, 1)`%), while specificity is exquisite (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "specificity"] * 100, 1)`%). This is fairly common for class imbalances. The model performs significantly better where the data are more abundant, and because most participants in the study are not myopic, high specificity is easier to achieve. 
+The ROC curve is fairly unremarkable. The visualization shows that the default 50% threshold for converting the probabilities to hard "yes/no" predictions is somewhat problematic. The sensitivity at this cutpoint is very poor (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "sensitivity"] * 100, 1)`%), while specificity is exquisite (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "specificity"] * 100, 1)`%). This is fairly common for class imbalances, and it is a consequence of the cutoff more than a flaw in the model. Since the event rate is low and the classes overlap, very few children have an estimated probability of myopia above 50%, so the default rule rarely predicts an event. Even a perfectly calibrated model would behave this way. The sensitivity and specificity shown here are a single point on the ROC curve; other cutoffs give different trade-offs between the two. 
 
 We quantified performance using a variety of methods. @tbl-plain-metrics shows several statistics for both hard and soft prediction types. When assessing class probability estimates, the Brier scores for each model are acceptably low, and most areas under the ROC curves are objectively large. The areas under the precision-recall curves are mediocre, with the largest possible value being 1.0 and poor values are below `r signif(mean(myopia_train$class == "yes"), digits = 3)`. 
 
@@ -884,6 +884,14 @@ We'll focus on the first two options.
 
 To choose the threshold using a custom cost metric (the first option in the list above), we would have to determine an appropriate cost structure for false positives and false negatives, usually based on the consequences of either error. For our myopia example, this is a somewhat subjective choice that depends on some context-specific rationale. In other cases, the costs might be analytically calculated as a function of monetary costs [@zadrozny2001learning]. @fig-class-cost shows examples of RuleFit cost curves when the false-positive cost is fixed at 1.0 and the cost of a false negative varies in severity. The y-axis is the mean of the cost values averaged across the `r nrow(myopia_rs)` assessment sets. 
 
+When the class probability estimates are well calibrated, there is a theoretical answer [@elkan2001foundations]. Let $\mathbb{c}_{j|k}$ be the cost of predicting class $j$ for a sample that is truly class $k$ (we'll return to this notation in @sec-cost-sensitive-learning), and let the event be the first class. Suppose correct predictions have no cost, so that $\mathbb{c}_{1|2}$ is the cost of a false positive and $\mathbb{c}_{2|1}$ is the cost of a false negative. For sample $i$ with predictors $\boldsymbol{x}_i$, denote $\pi_i = Pr[Y = 1 | \boldsymbol{x}_i]$ as the true (posterior) probability of the event. Predicting an event has an expected cost of $(1 - \pi_i)\,\mathbb{c}_{1|2}$, and predicting a non-event has an expected cost of $\pi_i\,\mathbb{c}_{2|1}$. The first is smaller when the probability is greater than a threshold value: 
+
+$$
+\pi_i \ge t^* = \frac{\mathbb{c}_{1|2}}{\mathbb{c}_{1|2} + \mathbb{c}_{2|1}}
+$$ {#eq-cost-threshold}
+
+In practice, we don't know $\pi_i$ and estimate it with $\hat{p}_{i1}$, so this threshold assumes that the model is sufficiently well-calibrated. If the two errors are equally costly, $t^* = 1/2$, which is the default probability cutoff. 
+
 ```{r}
 #| label: myopia-rbe-threshold
 #| include: false
@@ -950,12 +958,23 @@ cost_mean_mtr <-
 cost_best_mtr <-
   cost_mean_mtr |> slice_min(cls_cost, by = c(cost_val))
 
+# Empirical and theoretical (false-positive cost of 1.0) thresholds for the text
+cost_thresholds <-
+  cost_best_mtr |>
+  slice_min(threshold, by = cost_val, with_ties = FALSE) |>
+  arrange(cost_val) |>
+  mutate(theory = 1 / (1 + cost_val))
+cost_empirical_txt <-
+  cli::format_inline("{paste0(round(cost_thresholds$threshold * 100), '%')}")
+cost_theory_txt <-
+  cli::format_inline("{paste0(round(cost_thresholds$theory * 100, 1), '%')}")
+
 cost_mean_mtr |>
   ggplot(aes(threshold, col = format(cost_val))) +
   geom_point(aes(y = cls_cost), alpha = 1) +
   geom_line(aes(y = cls_cost), alpha = 1) +
   geom_point(data = cost_best_mtr, aes(y = cls_cost), cex = 3) +
-  labs(x = "Probability Threshold", y = "Total Cost", col = "Cost of FN") +
+  labs(x = "Probability Threshold", y = "Mean Cost", col = "Cost of FN") +
   scale_x_continuous(labels = label_percent()) +
   scale_color_manual(
     values = c("#c3cf88", "#ABDDA4FF", "#66C2A5FF", "#3288BDFF")
@@ -963,7 +982,7 @@ cost_mean_mtr |>
   theme(legend.position = "top")
 ```
 
-The figure shows that increasing the cost of incorrectly predicting the events tends to yield smaller thresholds. This is because more points are classified as events, regardless of their actual class. The cost metric penalizes incorrectly predicted non-events less, so the overall cost decreases substantially in the curves with higher false-negative costs. 
+The figure shows that increasing the cost of a false negative yields smaller thresholds, since calling more children myopic avoids the more expensive error. All of the curves converge as the threshold approaches zero, where every child is predicted to be myopic and only false positives remain. The thresholds with the smallest estimated cost were `r cost_empirical_txt`, compared to `r cost_theory_txt` from @eq-cost-threshold. The agreement is reasonable given that the curves are fairly flat near their minimums and that there are only a handful of events in each assessment set. When the probabilities are well calibrated, the theoretical value is a more stable choice than the empirical minimum. 
 
 ::: {.important-box}
 It is important to realize that this strategy only optimizes the probability threshold. The model fit (e.g., slope and intercept parameter estimates) has not been affected by the cost function.  In the next section, we will consider cost as the objective function that the model uses during training in @sec-cost-sensitive-learning. 
