@@ -302,7 +302,7 @@ This also brings up a somewhat counterintuitive pattern when dealing with class 
 
 Third, the event rate significantly affects our class probability estimates. Recall from @sec-nonlinear-da that the prior probability of each class ($Pr[Y = k]$ in @eq-discrim) is combined with the information in the predictors to produce the posterior probability. A model trained on data with the natural event rate already accounts for this; the prevalence is reflected in its estimates (e.g., in the intercept of a logistic regression), and no further adjustment is needed. However, when the event rate is low and the classes overlap, few samples will have a posterior probability above 50%, so the default cutoff will rarely predict an event.
 
-The situation changes when the event rate in the training set differs from the rate in the population being predicted, which is the case for several of the tools in @sec-imblance-correction. For example, suppose a model is trained on data that were balanced to have 50% events, and it estimates that a new sample has an 80% probability of being an event. If the true event rate is 5%, the corresponding posterior probability is about `r round(post_prob(0.05, 0.8) * 100, 0)`%. This model would have to produce a class probability estimate of `r round(needed_prob(0.05) * 100, 0)`% or more to correspond to a probability of at least 50% in the population (i.e., to overcome the prior). We'll discuss this idea in the next section as well as in @sec-prevalence-again.
+The situation changes when the event rate in the training set differs from the rate in the population being predicted, which is the case for several of the tools in @sec-imbalance-correction. For example, suppose a model is trained on data that were balanced to have 50% events, and it estimates that a new sample has an 80% probability of being an event. If the true event rate is 5%, the corresponding posterior probability is about `r round(post_prob(0.05, 0.8) * 100, 0)`%. This model would have to produce a class probability estimate of `r round(needed_prob(0.05) * 100, 0)`% or more to correspond to a probability of at least 50% in the population (i.e., to overcome the prior). We'll discuss this idea in the next section as well as in @sec-prevalence-again.
 
 In future sections, we'll use two predictors in the myopia data to visualize the effects of different techniques. In the upper-left panel of the lower diagonal of @fig-myopia-splom, we see the spherical equivalent refraction and axial length predictor data from the training set, colored by the outcome class. We used TabICL to model these data. Recall from @sec-cls-foundational that this is a pre-trained model: the training set is used as context when predicting, and there are no parameters to estimate or tune for our data. @fig-myopia-boundary shows the class boundary, defined using the 50% probability cutoff. The events (in red) occupy the space to the left of the main data stream. The boundary is a vertical line driven by the spherical equivalent refraction, and most events in the training set are on the wrong side of it. 
 
@@ -1077,7 +1077,7 @@ To summarize,  this section has focused on:
 
 Next we focus on direct methods for combating the imbalance. 
 
-## Strategy 2: Correcting the Imbalance {#sec-imblance-correction}
+## Strategy 2: Correcting the Imbalance {#sec-imbalance-correction}
 
 In the previous section, the only operation used to account for the small minority class was optimizing the probability threshold _after_ the model was chosen. In this section, we'll consider several methods for actively addressing the imbalance during model optimization. The two primary classes of techniques are: 
 
@@ -1597,7 +1597,7 @@ for (i in seq_along(nm3_info)) {
 }
 ```
 
-The technique called "NearMiss-1" retains the majority-class samples with the smallest average distances to their _K_ nearest neighbors. For example, using _K_ = 2, this table shows the distances between the minority and majority class samples:
+The technique called "NearMiss-1" retains the majority-class samples with the smallest average distances to their _K_ nearest neighbors in the minority class. For example, using _K_ = 2, this table shows the distances between the minority and majority class samples:
 
 ::: {.columns}
 ::::: {.column width="8%"}
@@ -1632,11 +1632,11 @@ nm1_gt |>
 
 For the first majority-class observation, its closest minority-class samples are #7 and #8 (each column's two nearest neighbors are highlighted with a background accent color). The average distance between its two neighbors, shown in the bottom row of the table, is `r round(nm1_dists[1], 2)`. To balance the data, NearMiss-1 would retain four samples: `r nm1_sel`.
 
-The algorithm for the second NearMiss variant focuses on using the _K_ farthest neighbors, i.e., those with the largest distances to the points. However, the instructions from @mani2003knn are somewhat ambiguous:
+The algorithm for the second NearMiss variant focuses on using the _K_ farthest neighbors, i.e., the minority-class samples with the largest distances to each majority-class point. @mani2003knn describe it as:
 
 > The second method (NearMiss-2) selects [majority] examples that are close to _all_ [minority] examples. In this method, examples are selected based on their average distances to the three farthest [minority] examples.  
 
-It is unclear whether the largest or the smallest average distance is used to determine which majority class data to keep. We'll assume the minimum average distance applies here. 
+The second sentence does not say whether the largest or the smallest average distance is used to determine which majority class data to keep. However, since the goal is to find majority-class samples that are close to _all_ of the minority class, the samples with the smallest average distances are retained. 
 
 This table highlights the two furthest neighbors (i.e., "2FN") and their average distances: 
 
@@ -1673,7 +1673,7 @@ nm2_gt |>
 
 Note that the neighbors are the opposite of those in the previous table. In this instance, we would retain samples `r nm2_sel`. 
 
-NearMiss-3 is a two-step process. First, we find the nearest _K_<sub>1</sub> neighbors for each minority sample. Any majority-class samples not on the neighbor list are excluded. Next, we determine the _K_<sub>2</sub> nearest neighbors of the majority-class samples. Of these, the majority-class observations with the _largest_ average distance are retained. 
+For NearMiss-3, @mani2003knn retain a given number of the closest majority-class samples for each minority-class sample, so that every minority-class point is surrounded by some majority-class data. We describe the two-step version of this idea that is used by common implementations. First, we find the nearest _K_<sub>1</sub> neighbors for each minority sample. Any majority-class samples not on the neighbor list are excluded. Next, we determine the _K_<sub>2</sub> nearest minority-class neighbors of the remaining majority-class samples. Of these, the majority-class observations with the _largest_ average distance are retained. 
 
 In our example, we'll use two neighbors for both calculations. In the first stage, the majority sample #3 is not a neighbor of any minority-class point, so it is discarded. 
 
@@ -1712,42 +1712,30 @@ nm3_gt |>
 
 Based on these distances, NearMiss-3 selects `r nm3_sel` to include in the majority class. 
 
+When NearMiss is applied to the myopia data below, we use NearMiss-1. 
+
 ```{r}
 #| label: tomek-calcs
 #| include: false
 
-nn_mat_min <- nn_mat_maj <- dist_mat * 0
-tom_col_info <- apply(distances, 2, dist_and_ind, k = 1)
-tom_col_nn <- map_int(tom_col_info, ~ .x$ind)
-tom_row_info <- apply(distances, 1, dist_and_ind, k = 1)
-tom_row_nn <- map_int(tom_row_info, ~ .x$ind)
+# Tomek links are mutual nearest neighbors, among all of the points, that are in
+# different classes. The rows of min_maj are in the same order as the ids.
+all_dist <- min_maj |> select(V1, V2) |> dist() |> as.matrix()
+diag(all_dist) <- Inf
+tomek_nn <- apply(all_dist, 1, which.min)
+tomek_mutual <- tomek_nn[tomek_nn] == seq_along(tomek_nn)
+tomek_opposite <- min_maj$class != min_maj$class[tomek_nn]
+tomek_link <- tomek_mutual & tomek_opposite
 
-min_ind <- 7:10
-for (i in seq_along(tom_col_nn)) {
-  tmp_row <- tom_col_nn[i]
-  nn_mat_maj[tmp_row, i] <- 1
-}
-
-for (j in seq_along(tom_row_info)) {
-  tmp_col <- tom_row_nn[j]
-  nn_mat_min[j, tmp_col] <- 1
-}
-
-# nn_mat_min
-keep_min <- apply(nn_mat_min, 2, function(x) all(x == 0)) |> which() |> names()
-
-# nn_mat_maj
-keep_maj <- apply(nn_mat_maj, 1, function(x) all(x == 0)) |> which() |> names()
-
-tomek_sel <- sort(c(keep_maj, keep_min))
+tomek_sel <- as.character(min_maj$id[!tomek_link])
 tomek_sel <- cli::format_inline("{paste0('#', tomek_sel)}")
 
 tomek_myopia <- imbalanced_sampled |> filter(Data == "Tomek") |> count(class)
 ```
 
-Tomek Links [@ivan1976two] is a filtering method that is the opposite of NearMiss. In this case, we will _remove_ data points that are close to some theoretical class boundary. The goal is to create a sort of gap between the predictor distributions for each class. For each class, we determine the (single) nearest neighbor from the opposite class. Two samples form a Tomek Link when they are each other's nearest neighbors and belong to opposing classes. We would remove both data points that form such a link. @kubat1997addressing describe algorithms with similar goals. 
+Tomek Links [@ivan1976two] is a filtering method that takes the opposite approach to the first two NearMiss methods. In this case, we will _remove_ data points that are close to some theoretical class boundary. The goal is to create a sort of gap between the predictor distributions for each class. For each sample, we determine its (single) nearest neighbor among all of the other training set points, regardless of class. Two samples form a Tomek Link when they are each other's nearest neighbors and belong to opposing classes. We would remove both data points that form such a link. @kubat1997addressing describe algorithms with similar goals. 
 
-An easy example from @fig-near-miss is the closeness of samples #4 and #9. They are extremely close to one another, yet in different classes; this constitutes a Tomek Link. A counter-example is sample #3; its neighbor is #9, but the converse is not true since #9 and #4 are neighbors. For this data set, only samples `r tomek_sel` are _not_ Tomek Links, and these are retained. 
+An easy example from @fig-near-miss is the closeness of samples #4 and #9. They are extremely close to one another, yet in different classes; this constitutes a Tomek Link. A counter-example is sample #3; its nearest neighbor is #1, which is in the same class, so it cannot be part of a link. Sample #8 is another: its nearest neighbor (#2) is in the opposite class, but the converse is not true since #2 is closer to #7. For this data set, only samples `r tomek_sel` are _not_ Tomek Links, and these are retained. 
 
 When applied to the myopia data, we used an implementation that removes only the majority-class member from each link. All `r tomek_myopia$n[tomek_myopia$class == "yes"]` myopic samples are retained, and the number of non-myopic rows in the training set drops from `r sum(myopia_train$class == "no")` to `r tomek_myopia$n[tomek_myopia$class == "no"]`. Even this small reduction affects the class boundary: for the TabICL models in @fig-myopia-subsampling, `r imbalanced_hits["Tomek"]` events are correctly identified with the reduced data, compared to `r imbalanced_hits["Original"]` with the full training set. 
 
@@ -1894,7 +1882,13 @@ Cost-sensitive learning is a technique that ensures the model places greater emp
 
 If we have $C$ classes, we could create a cost matrix that defines the specific costs $\mathbb{c}_{j|k}$ of incorrectly predicting a data point to be class $j$ when it is truly class $k$. In many instances, the diagonal terms of this matrix are zero since there is no real "cost" to making the correct prediction. In some cases, different types of benefits are associated with different types of correct predictions. See @elkan2001foundations for an example. However, for this discussion, we will assume the diagonal is zero. 
 
-With this cost structure, we can use the predicted class probabilities to estimate the expected cost for a dataset by averaging individual costs. Let's say that $C=3$ and the cost matrix is 
+With this cost structure, we can use the predicted class probabilities to estimate the expected cost for a dataset by averaging individual costs. Using the class indicators $y_{ik}$ and the probability estimates $\hat{p}_{ij}$, the cost for sample $i$ is
+
+$$
+cost_i = \sum_{k=1}^C y_{ik}\sum_{j=1}^C \hat{p}_{ij}\,\mathbb{c}_{j|k}
+$$ {#eq-expected-cost}
+
+In other words, the costs in the column for the true class are weighted by the estimated probabilities of each class. Let's say that $C=3$ and the cost matrix is 
 
 $$
 \mathbb{C} = 
@@ -1952,16 +1946,21 @@ cost_tbl |>
   tab_spanner(columns = A:C, label = "Probability Estimates")
 ```
 
-First, consider the top three rows, which contain equivocal class probability estimates for each class. The resulting classification costs vary considerably because the class costs are asymmetric. The Third row has the worst results because the cost structure specifies that the third class is the most important to classify correctly (in elements $\mathbb{C}_{13}$ and $\mathbb{C}_{23}$). The fourth row shows an example mispredicted as class B when it is actually class A. The cost is not high since the elements in the first column of $\mathbb{C}$ are not large relative to the others. The worst cost corresponds to the bottom row, where mispredicting class C as either class A or class B incurs the highest costs. This is compounded by the very small probability of class C, which downweights the effect of $\mathbb{C}_{13}$. 
+First, consider the top three rows, which contain equivocal class probability estimates for each class. The resulting classification costs vary considerably because the class costs are asymmetric. The third row has the worst results because the cost structure specifies that the third class is the most important to classify correctly (in elements $\mathbb{c}_{1|3}$ and $\mathbb{c}_{2|3}$). The fourth row shows an example mispredicted as class B when it is actually class A. The cost is not high since the elements in the first column of $\mathbb{C}$ are not large relative to the others. The worst cost corresponds to the bottom row, where mispredicting class C as either class A or class B incurs the highest costs. This is compounded by the very small probability estimated for class C; 90% of the probability is assigned to the two incorrect (and expensive) classes. 
 
-If our ML model can use custom objective functions, minimizing the expected cost is a fairly rational way to ensure it is fit for purpose. If not, we can use the expected cost to help optimize our model's tuning parameters (as we did in @fig-class-cost). 
+There are two things to note about @eq-expected-cost. First, it weights each possible error by its estimated probability. It is not the cost of the hard class predictions, which is what was computed for @fig-class-cost. Second, it is not a proper scoring rule. Since it is linear in the probability estimates, it rewards moving all of the probability to a single class and can favor models with overconfident (i.e., poorly calibrated) estimates. 
 
-Another way some researchers have parameterized cost is by collapsing the matrix, yielding a general cost for misclassifying a sample, regardless of what it was misclassified as. In this case, we sum the cost matrix over the columns, yielding a single cost per class. @ting1998inducing first describes these as _class weights_. In the example matrix shown above, the class weights are $\mathbb{C}_1 = 0.75$, $\mathbb{C}_2 = 1.75$, and $\mathbb{C}_3 = 5.00$. For a two-class outcome (e.g., myopia or not), the class weights are the two off-diagonal entries in the cost matrix. 
+With those caveats, if our ML model can use custom objective functions, minimizing the expected cost is a fairly rational way to ensure it is fit for purpose. If not, we can use a cost metric to help optimize our model's tuning parameters (as we did for the threshold in @fig-class-cost). 
+
+The cost matrix also defines how the probability estimates should be converted to hard class predictions: predict the class $j$ with the smallest value of $\sum_{k}\hat{p}_{ik}\,\mathbb{c}_{j|k}$. When all of the costs are equal, this is the most likely class. For two classes, it reduces to the threshold in @eq-cost-threshold. 
+
+
+Another way some researchers have parameterized cost is by collapsing the matrix, yielding a general cost for misclassifying a sample, regardless of what it was misclassified as. In this case, we sum each column of the cost matrix (i.e., over the possible predicted classes), yielding a single cost per true class: $w_k = \sum_j \mathbb{c}_{j|k}$. @ting1998inducing first describes these as _class weights_. In the example matrix shown above, the class weights are $w_1 = 0.75$, $w_2 = 1.75$, and $w_3 = 5.00$. Some information is lost when there are more than two classes; the matrix above treats predicting class C as class A as worse than predicting it as class B, but the class weights do not make this distinction. For a two-class outcome (e.g., myopia or not), the class weights are the two off-diagonal entries in the cost matrix, and nothing is lost. 
 
 If we consider class-specific costs as weights, we can generalize many performance metrics to be cost-sensitive. For example, we can make the Brier score cost-sensitive using a modified version of @eq-brier
 
 $$
-Brier = \frac{1}{WC}\sum_{i=1}^n w_i\sum_{k=1}^C (y_{ik} - \hat{p}{ik})^2,
+Brier = \frac{1}{WC}\sum_{i=1}^n w_i\sum_{k=1}^C (y_{ik} - \hat{p}_{ik})^2
 $$ {#eq-brier-cost}
 
 where $w_i$ is the cost or weight for sample $i$ (which can be constant for the point in class $k$) and $W$ is the sum of the $n$ weights. Suppose we have two classes and use $w_i = 5$ for class 1 and $w_i = 1$ for the second class, the first class will have five times more influence on the objective function. In this way, we can train the model to perform better at predicting specific classes than others. This is the basis for _cost-sensitive learning_^[Note that our previous use of costs in @fig-class-cost was _after_ the model was trained. In this section, we will use weights/costs so that the model adapts to the cost structure during training.]. 
@@ -1978,11 +1977,20 @@ If the model implementation supports case weights, we can use importance weights
 While not related to class imbalances, importance weights are also useful for time-series data, where we want more recent data to have higher priority in the model fit. They can also help handle problematic or anomalous data in a model. For example, data collected during the global COVID-19 pandemic may negatively affect fits, but it may still need to be included. Assigning small case weights to these rows may solve those issues. 
 :::
 
-Note that the scale of class weights may differ across metrics and/or models. For one model, minority-class weights ranging from 1 to 50 might perform the same as those for another model/metric, which range from 1 to 5. Tuning the weights can involve some trial and error. 
+Note that the scale of class weights may differ across metrics and/or models. In principle, only the ratio of the weights matters. In practice, their absolute values can interact with other parts of the model, such as a penalty, the minimum amount of data required in a tree node, or the learning rate. For one model, minority-class weights ranging from 1 to 50 might perform the same as those for another model/metric, which range from 1 to 5. Tuning the weights can involve some trial and error. 
 
 If your problem has a well-known cost structure, likely expressed in monetary units, there is probably little ambiguity. Otherwise, we might use class weights to reduce the likelihood of tragic errors or help the model overcome severe class imbalance. In other words, the "importance" in importance weights could mean many different things. 
 
 For example, @fig-myopia-cost-fda shows the same data as @fig-myopia-boundary. TabICL cannot use case weights, so we'll switch to a flexible discriminant analysis (FDA) model with MARS basis functions and two-way interactions. We fit the model twice: once with equal weights and once with case weights that gave the myopic data (in red) a 15-fold larger impact on the objective function than the non-myopic children. With weights, the class boundary shifts to encompass a larger portion of the minority class than in the unweighted fit. 
+
+We can anticipate how class weights affect the probability estimates. Suppose the events have a weight of $w$ and the non-events have a weight of one. For a model that is flexible enough to represent the true probabilities ($\pi_i$), a weighted objective function, such as @eq-brier-cost, is minimized by
+
+$$
+\pi_i^{w} = \frac{w\,\pi_i}{w\,\pi_i + (1 - \pi_i)}
+$$ {#eq-weight-shift}
+
+instead of $\pi_i$. In other words, the odds of the event are multiplied by $w$. A weighted model's prediction is at least 50% when $\pi_i \ge 1/(1 + w)$, which is @eq-cost-threshold with a false-negative cost of $w$. For example, the 15-fold weight used in @fig-myopia-cost-fda corresponds to a threshold of `r round(1 / 16 * 100, 1)`% for an unweighted model. This relationship is only approximate in practice; regularization and limits on model complexity mean that the weights also change where the model focuses its effort, which can help or hurt. 
+
 
 ::: {#fig-myopia-cost-fda}
 ```{r}
@@ -2030,7 +2038,7 @@ myopia_smol_formatted |>
 Flexible discriminant fits to the myopia training set. The shading and solid contour come from the cost-sensitive fit, where myopic subjects had a 15-fold higher cost in the objective function. The dashed contour is from the unweighted fit. Using the default 50% threshold, `r fda_cost_capture` of the `r sum(myopia_smol_formatted$class == "yes")` events (in red) are identified with the weights and `r fda_plain_capture` without them.
 :::
 
-Case weights based on the class can also approximate some of the subsampling methods shown in the previous section. For example, instead of dropping training-set rows, we can adjust the importance weights so the sum of weights in the majority class equals the sum of weights in the minority class. This may yield a better model because the majority class is not lost.  Similarly, an approximation to upsampling would increase only the minority-class weights so the class-weight totals are in equilibrium. This would also result in faster training times (and lower memory usage) than basic oversampling.
+Case weights based on the class can also approximate some of the subsampling methods shown in the previous section. For example, instead of dropping training-set rows, we can adjust the importance weights so the sum of weights in the majority class equals the sum of weights in the minority class. This may yield a better model because the majority class is not lost.  Similarly, an approximation to upsampling would increase only the minority-class weights so the class-weight totals are in equilibrium. Since it is the ratio of the weights that matters, these two weighting schemes are essentially equivalent to one another. This would also result in faster training times (and lower memory usage) than basic oversampling.
 
 It is worth noting that some stochastic ensemble implementations (e.g., boosting and random forests) often confuse the terms "case weights" and "sampling weights." In these instances, the weights are used to preferentially sample the training set while fitting the models (usually trees) without directly impacting the objective function. This process is more akin to downsampling and upsampling than to cost-sensitive learning. 
 
