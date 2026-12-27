@@ -1114,7 +1114,7 @@ myopia_down_formatted <-
 results_load("myopia_sampled")
 ```
 
-This approach is straightforward: every class with more data than the minority class is randomly sampled, ensuring all classes have the same number of training-set points. The minority class stays the same. For our myopia data, the majority class is randomly reduced from `r sum(myopia_train$class == "no")` to `r sum(myopia_down_formatted$class == "no")` patients. @fig-myopia-subsampling shows examples of the two predictor subsets, including how the TabICL class boundary changes with the reduced dataset. The same class boundary is shown in each facet. The boundary remains close to a vertical line, as in @fig-myopia-boundary, but has shifted right, capturing more events with the default 50% cutoff (at the expense of increased false positives). 
+This approach is straightforward: every class with more data than the minority class is randomly sampled, ensuring all classes have the same number of training-set points. The minority class stays the same. For our myopia data, the majority class is randomly reduced from `r sum(myopia_train$class == "no")` to `r sum(myopia_down_formatted$class == "no")` patients. @fig-myopia-subsampling shows an example with two predictors, including how the TabICL class boundary changes with the reduced dataset. Note that this figure pairs the spherical equivalent refraction with the vitreous chamber depth instead of the axial length used in @fig-myopia-boundary; these two predictors are highly correlated (@fig-myopia-splom). The left facet shows the original training set, the right facet shows the modified version, and the same class boundary (fit to the modified data) is drawn in both. With downsampling, the boundary remains close to a vertical line but has shifted right relative to the one from the original training set, capturing more events with the default 50% cutoff (at the expense of increased false positives). 
 
 ::: {#fig-myopia-subsampling}
 ::::: {.figure-content}
@@ -1132,124 +1132,15 @@ library(munsell)
 library(scales)
 
 source("https://raw.githubusercontent.com/aml4td/website/main/R/shiny-setup.R")
-# source("https://raw.githubusercontent.com/aml4td/website/main/R/shiny-sa.R")
-
-ui <- page_fillable(
-  theme = bs_theme(bg = "#fcfefe", fg = "#595959"),
-  padding = "1rem",
-  layout_columns(
-    fill = FALSE,
-    col_widths = breakpoints(sm = c(-1, 10, -1)),
-    column(
-      width = 10,
-      selectInput(
-        inputId = "method",
-        label = " ",
-        choices = c(
-          "Downsampled",
-          "SMOTE",
-          "ROSE",
-          "Near Miss",
-          "Tomek"
-        ),
-        selected = c("Downsampled")
-      )
-    )
-  ),
-  as_fill_carrier(plotOutput("plot")),
-  br(),
-  textOutput("text")
+source(
+  "https://raw.githubusercontent.com/aml4td/website/main/R/shiny-myopia-sampling.R"
 )
 
-server <- function(input, output) {
-  load(url(
-    "https://raw.githubusercontent.com/aml4td/myopia/main/results/myopia_sampled.RData"
-  ))
-
-  xrng <- range(imbalanced_sampled$spherical_equivalent_refraction)
-  yrng <- range(imbalanced_sampled$vitreous_chamber_depth)
-
-  orig <- imbalanced_sampled %>%
-    dplyr::filter(Data == "Original")
-
-  output$plot <-
-    renderPlot(
-      {
-        dat <- imbalanced_sampled %>%
-          dplyr::filter(Data == input$method) |>
-          dplyr::bind_rows(orig) |>
-          dplyr::mutate(
-            Data = factor(Data, levels = c("Original", input$method))
-          )
-
-        grid <- imbalanced_grid %>%
-          dplyr::filter(Data == input$method) |>
-          dplyr::select(-Data) |>
-          filter(!is.na(.pred_yes))
-        p <-
-          dat |>
-          ggplot(
-            aes(
-              spherical_equivalent_refraction,
-              vitreous_chamber_depth
-            )
-          ) +
-          geom_point(
-            aes(
-              col = class,
-              pch = class
-            ),
-            cex = 1.6,
-            alpha = 2 / 3
-          ) +
-          facet_wrap(~Data) +
-          coord_fixed(ratio = 1.4, xlim = xrng, ylim = yrng)
-
-        p <- p +
-          theme(legend.position = "top") +
-          scale_color_brewer(drop = FALSE, palette = "Set1", direction = 01) +
-          theme_light_bl()
-
-        p <-
-          p +
-          geom_tile(data = grid, aes(fill = .pred_yes), alpha = .1) +
-          geom_contour(
-            data = grid,
-            aes(z = .pred_yes),
-            breaks = 1 / 2,
-            col = "black"
-          ) +
-          scale_fill_gradient2(
-            low = "#377EB8",
-            mid = "white",
-            high = "#E41A1C",
-            midpoint = 0.5
-          ) +
-          labs(
-            x = "spherical equivalent refraction",
-            y = "vitreous chamber depth",
-            fill = "Probability"
-          )
-        print(p)
-      },
-      res = 100
-    )
-  
-  output$text <-
-    renderText(
-      paste(
-        "Using the default 50% threshold, this method correctly identified", 
-        imbalanced_hits[input$method], 
-        "truly myopic subjects (out of 60).") 
-    )
-}
-
-app <- shinyApp(ui = ui, server = server)
 app
 ```
 :::::
 
-The effect of a few sampling and synthesis techniques on two of the predictors in the myopia training set. The class boundary is from a TabICL model and is based on a 50% probability cutoff.
+The effect of a few sampling and synthesis techniques on two of the predictors in the myopia training set (the spherical equivalent refraction and the vitreous chamber depth). The class boundary is from a TabICL model fit to the modified data and is based on a 50% probability cutoff.
 :::
 
 Besides rebalancing, downsampling also speeds up training. The downside is that important information might be lost in the majority class(es) due to random sampling. This diminishes the influence of the majority class and creates a smaller training set. Another effect is that our models tend to be more simplistic, as the reduced data cannot support excessive complexity. Finally, reducing the training set can impede effective in-context learning that tabular foundational models rely on (as we'll see below). 
@@ -1264,7 +1155,7 @@ Upsampling is probably the least used of these techniques due to these issues.
 
 The Synthetic Minority Oversampling Technique (SMOTE) combines random sampling with the creation of novel data points, which are fusions and/or perturbations of existing points. There are a few flavors of this method, but we'll focus on the original technique by @chawla2002smote where all predictors are required to be numeric. 
 
-For each data point in the minority class, compute its K-nearest neighbors within that class. To create a new artificial data point, we select a minority class point at random ($\boldsymbol{x}_i$) as well as one of its neighbors ($\boldsymbol{x}_{i'}$). We compute the difference between the chosen neighbor and the original data point, $\boldsymbol{\delta} = \boldsymbol{x}_{i'} - \boldsymbol{x}_i$, and a single uniform random number $u \sim U(0, 1)$. The new point is $\boldsymbol{x}^* = \boldsymbol{x}_i + u\boldsymbol{\delta}$. Essentially, SMOTE draws a line segment between the selected point and its chosen neighbor, then randomly places the new sample on it^[The pseudo-code in @chawla2002smote generates a separate random number for each predictor, which would place the new point anywhere inside the hyperrectangle defined by the two points. However, the text and the worked example in that paper use a single random number, as does the implementation that we use, so new points fall on the line segment.]. 
+For each data point in the minority class, compute its K-nearest neighbors within that class. To create a new artificial data point, we select a minority class point at random ($\boldsymbol{x}_i$) as well as one of its neighbors ($\boldsymbol{x}_{i'}$). We compute the difference between the chosen neighbor and the original data point, $\boldsymbol{\delta} = \boldsymbol{x}_{i'} - \boldsymbol{x}_i$, and a single uniform random number $u \sim U(0, 1)$. The new point is $\boldsymbol{x}^* = \boldsymbol{x}_i + u\boldsymbol{\delta}$. Essentially, SMOTE draws a line segment between the selected point and its chosen neighbor, then randomly places the new sample on it^[The pseudo-code in @chawla2002smote generates a separate random number for each predictor, which would place the new point anywhere inside the hyperrectangle defined by the two points. However, the text and the worked example in that paper use a single random number, as does the implementation that we use, so new points fall on the line segment.]. The user of nearest neighbors means that the predictors should be standardized via center/scaling or other means. 
 
 @fig-smote-rose illustrates the process using a selected point (large red circle) in the northwest portion of the previously shown overall predictor space. A neighbor was selected below and to the right of the original point (large red square). The dashed line shows where newly synthesized points can be placed, and twenty examples are shown (open circles). 
 
@@ -1465,25 +1356,29 @@ p_smote <-
 p_smote + p_rose
 ```
 
-Note that SMOTE does not center the new samples around the original point; they can only be adjacent to it, since newly created data points must lie between the original point and their neighbor. This can clump or cluster points to some degree. This can be seen in @fig-myopia-sampling where there are gaps in the minority class distribution where no minority class data reside.  This can be resolved by increasing the number of neighbors, but adding too many would lead to overlap in predictor distributions for each class. One could tune the number of neighbors, but it may not produce a clear winner for this parameter.  
+Note that SMOTE does not center the new samples around the original point; they can only be adjacent to it, since newly created data points must lie between the original point and their neighbor. This can clump or cluster points to some degree. This can be seen in @fig-myopia-subsampling where there are gaps in the minority class distribution where no minority class data reside.  This can be resolved by increasing the number of neighbors, but adding too many would lead to overlap in predictor distributions for each class. One could tune the number of neighbors, but it may not produce a clear winner for this parameter.  
 
-Using the default of five nearest neighbors, the SMOTE version of the data is shown on the right in @fig-myopia-sampling. Due to the tight clustering, the TabICL class boundary substantially overfits the new training set: it wraps around individual clusters of synthetic points, creating several disconnected regions. If the real data contained only these two predictors, we would probably want to tune the number of SMOTE nearest neighbors, along with any other modeling or preprocessing parameters. 
+Using the default of five nearest neighbors, the SMOTE version of the data is shown on the right in @fig-myopia-subsampling (labeled "SMOTE (default)"). Due to the tight clustering, the TabICL class boundary substantially overfits the new training set: it wraps around individual clusters of synthetic points, creating several disconnected regions. If the real data contained only these two predictors, we would probably want to tune the number of SMOTE nearest neighbors, along with any other modeling or preprocessing parameters. 
+
+To show the effect of this parameter, @fig-myopia-subsampling also includes a version where every other minority class point is a candidate neighbor (labeled "SMOTE (All NN)"). The synthetic points fill the region occupied by the minority class much more evenly, without the tight clusters produced by the default. 
 
 In @chawla2002smote, they also outline a modified version of SMOTE that can use both quantitative and qualitative predictors.  Other authors have extended the method to high-dimensional data [@blagus2013smote] and to other situations. @han2005borderline also describes a version that concentrates sampling in regions where the predictor distributions of different classes overlap (a.k.a., the borderline). This is similar in spirit to the NearMiss algorithms described below. 
 
 #### ROSE {#sec-rose}
 
-ROSE (short for Random OverSampling Examples) also generates new synthetic observations [@menardi2014training]. Instead of using nearest neighbors, ROSE computes kernel density estimates for continuous predictors and uses this information to generate new samples in the neighborhood of a randomly sampled point. As described in @sec-naive-bayes, kernel density estimates (KDEs) are flexible nonparametric tools for approximating the distributions of numeric predictors. For each numeric predictor, class-specific univariate KDEs are estimated and can be used to simulate a new random multivariate data point centered at the selected prototype. @RJ2014008 uses a covariance matrix that is the optimal smoothing matrix under the assumption that the data are multivariate Gaussian. The standard deviation for predictor $j$ used to simulate a new sample is 
+ROSE (short for Random OverSampling Examples) also generates new synthetic observations [@menardi2014training]. Instead of using nearest neighbors, ROSE is a smoothed bootstrap: it randomly selects a training set point from a class and generates a new sample in its neighborhood by adding random noise to the numeric predictors. This is equivalent to sampling from a kernel density estimate of the predictor distribution for that class. As described in @sec-naive-bayes, kernel density estimates (KDEs) are flexible nonparametric tools for approximating distributions. Here, the KDE is multivariate; a Gaussian kernel is centered on each training set point in the class, and a new sample is a random draw from the kernel of the selected prototype. @RJ2014008 uses a diagonal covariance matrix for the kernel that is the optimal smoothing matrix under the assumption that the data are multivariate Gaussian. For class $k$, the standard deviation for predictor $j$ used to simulate a new sample is 
 
 $$
-\sigma_j^* = h_j\sigma_j\left[\frac{4}{(p + 2)n_j\right]^{1/(p + 4)}
+\sigma_{jk}^* = h_{jk}\sigma_{jk}\left[\frac{4}{(p + 2)n_k}\right]^{1/(p + 4)}
 $$
 
-where $p$ is the number of predictors, $\sigma_j$ is the training set standard deviation for predictor $j$, and $h_j$ is the bandwidth multiper for that predictor. Since each predictor is estimated separately, the resulting multivariate sample assumes that predictors are independent. In a local area, this assumption is fairly reasonable. As in the naive Bayes discussion, $h_j$ is an optional multiplier for the bandwidth estimator that controls the spread of the local distribution. This can be tuned and can also be set as different adjustment factors for each predictor. Note that ROSE generates a completely synthetic data set; it does not augment the existing data with novel samples. 
+where $p$ is the number of numeric predictors, $n_k$ is the number of training set points in class $k$, $\sigma_{jk}$ is the standard deviation of predictor $j$ within that class, and $h_{jk}$ is the bandwidth multiplier. Since the kernel's covariance matrix is diagonal, the noise added to each predictor is independent of the others. This does not mean that the predictors are assumed to be independent. The kernels are centered on real data points, so the synthetic data retain the overall correlation structure of the class; only the local perturbations are uncorrelated. In a local area, this is fairly reasonable. As in the naive Bayes discussion, $h_{jk}$ is an optional multiplier for the bandwidth estimator that controls the spread of the local distribution. This can be tuned and can be set to different values for each class (and, in principle, each predictor). Note that ROSE generates a completely synthetic data set; it does not augment the existing data with novel samples. 
 
-@fig-smote-rose shows an example with $h_1 = h_2 = 0.5$ using the sample example point as the SMOTE visualization on the left. The shading and contours show two independent Gaussian distributions with $\sigma_j^*$, and the open circles are twenty examples sampled from these distributions. Compared to SMOTE, the new data are centered on the selected point and are not confined to the line segment between two existing points.
+The type of predictor matters. Qualitative predictors (i.e., factors) are not perturbed; a synthetic sample inherits the values of its prototype. However, any predictor stored as a number receives Gaussian noise, including binary indicators and counts. For the myopia data, this means that the synthetic values of the indicators for sex and parental myopia, as well as the integer-valued predictors such as age and the hours spent on different activities, are no longer restricted to their original values (and counts can become negative). If this is a concern, such predictors can be converted to factors before using ROSE or rounded back to valid values afterward. The same issue applies to the version of SMOTE described above, which interpolates between the numeric values of two samples. 
 
-For the reduced myopia data set, @fig-myopia-sampling shows the TabICL class boundary produced with a ROSE version of the training set, using the default $h_1 = h_2 = 1$. The new data shows less clustering than SMOTE with its default parameters. Unlike SMOTE, the increased sample size yields a simple fit that shifts the vertical class boundary to the right of the boundary produced by the original training set. 
+@fig-smote-rose shows an example with $h_1 = h_2 = 0.5$ using the same example point as the SMOTE visualization on the left. The shading and contours show two independent Gaussian distributions with $\sigma_j^*$, and the open circles are twenty examples sampled from these distributions. Compared to SMOTE, the new data are centered on the selected point and are not confined to the line segment between two existing points.
+
+For the two-predictor myopia data, @fig-myopia-subsampling shows the TabICL class boundary produced with a ROSE version of the training set, using the default $h_1 = h_2 = 1$. The new data shows less clustering than SMOTE with its default parameters. Unlike SMOTE, the increased sample size yields a simple fit that shifts the vertical class boundary to the right of the boundary produced by the original training set. 
 
 #### Neighbor-Based Sampling {#sec-knn-sampling}
 
@@ -1859,6 +1754,8 @@ When applied to the myopia data, we used an implementation that removes only the
 Another potential downside to removing Tomek Links is increased instability. Using a single nearest-neighbor approach yields high variance, since small changes in the data can lead to substantially different solutions. That added variance in the training set may carry over to the classifier. 
 
 Removing Tomek Links can be applied to datasets with balanced or unbalanced class frequencies; the goal is to reduce overlap in predictor distributions so the model can find a clearer trend in the data. It can also be used alongside other sampling or synthesis methods, preferably afterward. 
+
+As with SMOTE, the nearest neighbor calculation is appropriate when the predictors have been standardized or converted to the same units.  
 
 #### Comparisons Using the Myopia Data {#sec-myopia-sampling}
 
