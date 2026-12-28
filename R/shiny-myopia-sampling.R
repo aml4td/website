@@ -34,7 +34,7 @@ server <- function(input, output) {
   ))
 
   xrng <- range(imbalanced_sampled$spherical_equivalent_refraction)
-  yrng <- range(imbalanced_sampled$vitreous_chamber_depth)
+  yrng <- range(imbalanced_sampled$axial_length)
 
   orig <- imbalanced_sampled %>%
     dplyr::filter(Data == "Original")
@@ -59,7 +59,7 @@ server <- function(input, output) {
           ggplot(
             aes(
               spherical_equivalent_refraction,
-              vitreous_chamber_depth
+              axial_length
             )
           ) +
           geom_point(
@@ -95,7 +95,7 @@ server <- function(input, output) {
           ) +
           labs(
             x = "spherical equivalent refraction",
-            y = "vitreous chamber depth",
+            y = "axial length",
             fill = "Probability"
           )
         print(p)
