@@ -9,17 +9,2148 @@ knitr:
 ```{r}
 #| label: cls-imbalance-setup
 #| include: false
+
 source("../R/_common.R")
+source("../R/results_functions.R")
+# source("../R/_themes_ggplot.R")
 
 # ------------------------------------------------------------------------------
 
+library(rpart)
+library(partykit)
+library(ggparty)
 library(tidymodels)
-library(mirai)
+library(gt)
+library(probably)
+library(patchwork)
+library(themis)
+library(ggforce)
+library(discrim)
+library(RANN)
+library(tidyposterior)
+
+# ggparty 1.0.0.1 (CRAN and GitHub) builds mappings by setting the S3 class
+# "uneval", which ggplot2 >= 4.0.0 rejects. Rebuild them with aes() instead.
+# Remove once ggparty is updated.
+ggparty_adjust_mapping <- function(default_mapping, mapping) {
+  if (is.null(mapping)) {
+    return(default_mapping)
+  }
+  ggplot2::aes(
+    !!!utils::modifyList(as.list(default_mapping), as.list(mapping))
+  )
+}
+utils::assignInNamespace(
+  "adjust_mapping",
+  ggparty_adjust_mapping,
+  ns = "ggparty"
+)
 
 # ------------------------------------------------------------------------------
 # set options
 
 tidymodels_prefer()
+theme_set(theme_bw())
 set_options()
-daemons(parallel::detectCores())
+
+# ------------------------------------------------------------------------------
+# Class colors: red for the myopic (minority) class, blue for the other
+
+class_cols <- c(yes = "#E41A1C", no = "#377EB8")
+
+# ------------------------------------------------------------------------------
+
+closest_point <- function(x, what = ".threshold", target = 0.5) {
+  x$delta <- abs(x[[what]] - target)
+  dplyr::slice_min(x, delta, with_ties = FALSE)
+}
 ```
+
+```{r}
+#| label: load-data
+#| include: false
+
+# Created by R/myopia_data.R in aml4td/myopia
+results_load("myopia_data")
+
+# ------------------------------------------------------------------------------
+
+myopia_formatted <-
+  myopia_train |>
+  mutate(
+    father_myopic = factor(ifelse(father_myopic == 1, "myopic", "normal")),
+    mother_myopic = factor(ifelse(mother_myopic == 1, "myopic", "normal")),
+    sex = factor(ifelse(female == 1, "Female", "Male"))
+  ) |>
+  rename(
+    `paternal genetics` = father_myopic,
+    `maternal genetics` = mother_myopic
+  ) |>
+  rename_with(~ paste0(.x, ")"), contains("hours")) |>
+  rename_with(~ gsub("hours_", "hours (", .x), contains("hours")) |>
+  rename_with(~ gsub("_", " ", .x), everything()) |>
+  select(-female)
+
+# ------------------------------------------------------------------------------
+
+num_pred <- ncol(myopia_train) - 1
+max_num_terms <- num_pred + choose(num_pred, 2)
+
+# ------------------------------------------------------------------------------
+
+# Move a probability estimated at one event rate (`train_prior`) to a
+# population with another (`prior`). This assumes that the within-class
+# predictor distributions are the same in both. When the two rates are equal,
+# the estimate is returned unchanged.
+post_prob <- function(prior, estimate, train_prior = 0.5) {
+  odds <-
+    (estimate / (1 - estimate)) *
+    (prior / (1 - prior)) *
+    ((1 - train_prior) / train_prior)
+  odds / (1 + odds)
+}
+
+# The estimate (at `train_prior`) that corresponds to a probability of `target`
+# in a population with event rate `prior`; the inverse of post_prob().
+needed_prob <- function(prior, target = 0.5, train_prior = 0.5) {
+  odds <-
+    (target / (1 - target)) *
+    ((1 - prior) / prior) *
+    (train_prior / (1 - train_prior))
+  odds / (1 + odds)
+}
+```
+
+When the outcome classes have especially different rates of occurrence, we call this a _class imbalance_. Recalling the Wordle data shown in @sec-cls-distributions, we saw that the rates of correct word identification on the first and second guesses were very low relative to the other class values. 
+
+We'll focus on two-class problems in this chapter, although most of the tools described here can handle data sets with three or more classes^[We'll use the terms "majority" and "minority" class here. For more than two classes, you could substitute "non-minority" for "majority."]. Imbalances can frequently occur. For example, the rate of hospital laboratory specimens is very low [@mitani2020highly], as are most rates of infectious diseases and violent crimes. Other examples: 
+
+- In financial fraud detection, fraudulent transactions are a tiny fraction of the total. A widely used credit card dataset has roughly 0.17% positives [@dalpozzolo2015calibrating]. 
+
+- For network intrusion detection, malicious traffic is rare compared with benign traffic. Benchmark datasets such as CICIDS2017 try to reflect this [@sharafaldin2018toward].
+
+- Oil spill detection in satellite radar images is a classic case, since spills are rare compared with normal sea surface [@kubat1998machine].
+
+- In online advertising, clicks are rare relative to impressions, so click-through-rate models must handle a heavily skewed target [@he2014practical].
+
+- In text classification, toxic or abusive comments are a small share of online comments, as in the Jigsaw toxic comment challenge [@jigsaw2018toxic].
+
+This chapter will describe many modeling and statistical issues surrounding imbalances and how they can affect the interpretation of models and their estimates. Imbalances have been discussed at length in the literature. This chapter also aims to clarify many misconceptions about the "right way" to analyze such data. There is no global solution for modeling rare events, and we emphasize defining the purpose of models based on imbalanced data and choosing methods well suited to that purpose. 
+
+First, let's look at the main dataset used in this chapter.
+
+## Example: Predicting Myopia {#sec-myopia}
+
+For demonstration, we'll use data from the myopia study as described in Section 1.6.6 of @hosmer2013applied. Myopia (i.e., nearsightedness) can be caused by eye shape, genetics, and environmental conditions, including heavy use of computer or television screens. The data are from a medical study running from `r min(myopia_df$year)` to `r max(myopia_df$year)` and contained `r sum(myopia_df$female)` girls and `r sum(myopia_df$female == 0)` boys ranging from `r min(myopia_df$age)` to `r max(myopia_df$age)` years old. These data are from the initial exam and include demographic factors, several physiological eye measurements from an ocular examination, and whether either parent is also myopic. The outcome is determined after a five-year follow-up visit. In this study, `r sum(myopia_df$class == "yes")` (`r round(mean(myopia_df$class == "yes") * 100, 1)`%) of children were nearsighted at follow-up. 
+
+To begin, a 3:1 stratified split was used to partition the data into training and testing sets. Stratification was based on the outcome. This results in a training set of `r nrow(myopia_train)` children, only `r sum(myopia_train$class == "yes")` of whom are myopic. For the test set, `r sum(myopia_test$class == "yes")` children out of `r nrow(myopia_test)` were myopic. Because the training set and the number of events are small, we used five repeats of 10-fold cross-validation with the same stratification strategy. The repeats will help increase the precision of our resampling statistics. 
+
+::: {.important-box}
+It is critical that the test set reflects the true event rate in the population of interest. While we may change the event rate in the training set during model development, the test set data should be as consistent with reality as possible. 
+:::
+
+We'll conduct some quick exploratory data analysis, then proceed to create models based on traditional modeling methods, i.e., without making adjustments for class imbalance during model optimization. 
+
+### Exploring the Data {#sec-myopia-eda}
+
+```{r}
+#| label: myopia-age-sex
+#| include: false
+
+rates_by_age_sex <-
+  myopia_train |>
+  count(class, age, female) |>
+  pivot_wider(id_cols = c(female, age), names_from = class, values_from = n) |>
+  mutate(
+    yes = if_else(is.na(yes), 0, yes),
+    n = yes + no,
+    stats = map2(
+      yes,
+      n,
+      ~ tidy(binom.test(x = .x, n = .y, conf.level = .9))
+    ),
+    rate = map_dbl(stats, ~ .x$estimate),
+    lower = map_dbl(stats, ~ .x$conf.low),
+    upper = map_dbl(stats, ~ .x$conf.high),
+    Sex = if_else(female == 1, "Female", "Male")
+  )
+
+rates_by_parent <-
+  myopia_train |>
+  count(class, mother_myopic, father_myopic) |>
+  pivot_wider(
+    id_cols = c(mother_myopic, father_myopic),
+    names_from = class,
+    values_from = n
+  ) |>
+  mutate(
+    yes = if_else(is.na(yes), 0, yes),
+    n = yes + no,
+    stats = map2(
+      yes,
+      n,
+      ~ tidy(binom.test(x = .x, n = .y, conf.level = .9))
+    ),
+    rate = round(map_dbl(stats, ~ .x$estimate) * 100, 1),
+    lower = round(map_dbl(stats, ~ .x$conf.low) * 100, 1),
+    upper = round(map_dbl(stats, ~ .x$conf.high) * 100, 1)
+  ) |>
+  arrange(mother_myopic, father_myopic)
+```
+
+First, let's examine the participants' age and sex. @fig-myopia-age-sex shows the class percentages for 10 subgroups. The size of each point reflects the number of children in the subgroup, indicating that many are 6 years old, while very few are 9 years old. There were no nine-year-old myopic girls in the training set. 
+
+```{r}
+#| label: fig-myopia-age-sex
+#| echo: false
+#| out-width: 80%
+#| fig-width: 7
+#| fig-height: 4
+#| fig-cap: "Training set rates of myopia by age and sex of the children. The error bars are based on 90% confidence intervals, and the size of the point indicates the number of children in each subgroup."
+
+rates_by_age_sex |>
+  ggplot(aes(age, col = Sex)) +
+  geom_point(aes(y = rate, size = n), position = position_dodge(width = 0.25)) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    position = position_dodge(width = 0.25),
+    width = 0.2
+  ) +
+  scale_color_manual(values = c("#417839FF", "#E18727FF")) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 1)) +
+  labs(x = "Age", y = "Rate of Myopia") +
+  theme(legend.position = "top")
+```
+
+The points suggest a slight increase in myopia rates among girls, but this is well within the 90% confidence intervals. Because the points are concentrated in a single age group, it is difficult to determine whether there is an age trend. However, since the slight rate increase for girls is fairly constant across ages, there is little indication of an interaction between these factors. 
+
+Second, do genetics matter? If neither parent is myopic, the rates for their children are low: `r rates_by_parent$rate[1]`% with 90% confidence interval (`r rates_by_parent$lower[1]`%, `r rates_by_parent$upper[1]`%). When _both_ parents have the condition, the rate is  `r rates_by_parent$rate[4]`%  (CI: `r rates_by_parent$lower[4]`%, `r rates_by_parent$upper[4]`%), indicating a strong signal. 
+The effects of single paternal and maternal genetics are in between, with rates `r rates_by_parent$rate[2]`% and `r rates_by_parent$rate[3]`%.    
+
+The ocular exam yielded five separate eye measurements. @fig-myopia-splom shows a scatterplot matrix of pairwise relationships, colored by the outcome class. With one exception,  there is little to no correlation between predictors. However, axial length and vitreous chamber depth have a strong positive correlation. Additionally, most predictors have fairly symmetric distributions, although the spherical equivalent refraction data exhibit a moderately strong right skew. This predictor also shows some raw separation between the classes. 
+
+```{r}
+#| label: fig-myopia-splom
+#| echo: false
+#| out-width: 90%
+#| fig-width: 7
+#| fig-height: 7
+#| fig-cap: "Scatterplot matrix of eye measurements, colored by class. The diagonal panels are stacked density estimates of each predictor."
+
+myopia_train |>
+  select(class, spherical_equivalent_refraction:vitreous_chamber_depth) |>
+  rename_with(~ tolower(gsub("_", "\n", .x))) |>
+  ggplot(aes(x = .panel_x, y = .panel_y, col = class)) +
+  geom_point(alpha = 0.5, shape = 16, size = 1) +
+  geom_autodensity(aes(fill = class, col = class), alpha = 3 / 4) +
+  facet_matrix(vars(-class), layer.diag = 2, grid.y.diag = FALSE) +
+  scale_color_manual(values = class_cols) +
+  scale_fill_manual(values = class_cols) +
+  theme(legend.position = "top")
+```
+
+## Underlying Mathematical Issues {#sec-imbalance-math}
+
+Several aspects of class imbalance make it one of the most challenging problems in machine learning. 
+
+First, many performance metrics are not robust to imbalances. Recall that in @sec-cls-metrics, we used accuracy as a prime example. For a two-class outcome with an event rate of $\pi$, a model can automatically achieve an accuracy of $1 - \pi$ _without any predictors_, simply by predicting the majority class. This holds for most metrics, including the Brier score. The areas under the ROC and PR curves are notably effective in the presence of an imbalance [@sec-compare-roc-pr], as is the Kappa statistic. 
+
+Second, as one would expect, classes with the most data are most likely to be predicted well. For example, if the minority class is associated with the event of interest, the confidence intervals for specificity will reflect greater certainty (i.e., narrower intervals) than those for sensitivity. Another consequence of one class having most of the training data is that the model may be drawn to patterns in the majority class. This is especially true for high-complexity models (e.g., low bias). To demonstrate, @fig-myopia-cart shows a simple CART model fit to the myopia training data (using automated cost-complexity pruning). The first split captures most of the training set, since these children are easily predicted to be non-myopic. The remainder of the tree is splitting small amounts of non-myopic data to create pure terminal nodes. 
+
+```{r}
+#| label: fig-myopia-cart
+#| echo: false
+#| warning: false
+#| fig-width: 10
+#| fig-height: 7
+#| fig-cap: A CART fit to the myopia training set. The bars show the proportions of myopic (red) and non-myopic (blue) children in each terminal node. Most of the training set data are covered by the initial split, which focuses on the majority class.
+#| out-width: 75%
+
+myopia_cart <-
+  rpart(class ~ ., data = myopia_formatted) |>
+  as.party()
+
+ggparty(myopia_cart) +
+  geom_edge() +
+  geom_edge_label(
+    aes(label = breaks_label),
+    fill = "white",
+    nudge_y = 0,
+    linewidth = 0,
+    parse = TRUE,
+    size = 4,
+    shift = 0.5
+  ) +
+  geom_node_splitvar(
+    fill = "white",
+    size = 5,
+    label.padding = unit(0.15, "lines")
+  ) +
+  geom_node_plot(
+    gglist = list(
+      geom_bar(
+        aes(x = "", fill = class),
+        position = position_fill(),
+        alpha = 0.7
+      ),
+      theme_void(base_size = 14),
+      scale_fill_manual(values = class_cols)
+    )
+  ) +
+  geom_node_label(
+    aes(label = paste("n =", nodesize)),
+    ids = "terminal",
+    size = 4,
+    label.size = 0,
+    nudge_y = 0.02
+  )
+```
+
+The model is doing what it is intended to do; it doesn't know we might be most interested in our minority-class samples. The default objective function doesn't account for disparate class frequencies, so it optimizes over the entire training set, giving the majority class the most leverage. 
+
+This also brings up a somewhat counterintuitive pattern when dealing with class imbalances: less complex models tend to work better than highly complex models. In essence, the more a model can adapt to the data, the more likely it is to overfit to the majority class. The decision tree shown above is a good example. Tree-based models use a greedy optimization approach to train and can carve out small subspaces of predictors to make local predictions. It would be very difficult for a logistic regression to do the same, at least without complex feature engineering. As a result, these simpler models can have sufficient predictive power to be useful, but not enough to discern minute patterns in the data, which can lead to overfitting and incorrect predictions.  We'll see this pattern in the example data, which is admittedly small, but it has also repeated in much larger datasets with class imbalances. 
+
+Third, the event rate significantly affects our class probability estimates. Recall from @sec-nonlinear-da that the prior probability of each class ($Pr[Y = k]$ in @eq-discrim) is combined with the information in the predictors to produce the posterior probability. A model trained on data with the natural event rate already accounts for this; the prevalence is reflected in its estimates (e.g., in the intercept of a logistic regression), and no further adjustment is needed. However, when the event rate is low and the classes overlap, few samples will have a posterior probability above 50%, so the default cutoff will rarely predict an event.
+
+The situation changes when the event rate in the training set differs from the rate in the population being predicted, which is the case for several of the tools in @sec-imbalance-correction. For example, suppose a model is trained on data that were balanced to have 50% events, and it estimates that a new sample has an 80% probability of being an event. If the true event rate is 5%, the corresponding posterior probability is about `r round(post_prob(0.05, 0.8) * 100, 0)`%. This model would have to produce a class probability estimate of `r round(needed_prob(0.05) * 100, 0)`% or more to correspond to a posterior probability of at least 50% in the population (i.e., to overcome the prior). We'll discuss this idea in the next section as well as in @sec-prevalence-again.
+
+In future sections, we'll use two predictors in the myopia data to visualize the effects of different techniques. In the upper-left panel of the lower diagonal of @fig-myopia-splom, we see the spherical equivalent refraction and axial length predictor data from the training set, colored by the outcome class. We used TabICL to model these data. Recall from @sec-cls-foundational that this is a pre-trained model: the training set is used as context when predicting, and there are no parameters to estimate or tune for our data. @fig-myopia-boundary shows the class boundary, defined using the 50% probability cutoff. The events (in red) occupy the space to the left of the main data stream. The boundary is a vertical line driven by the spherical equivalent refraction, and most events in the training set are on the wrong side of it. 
+
+```{r}
+#| label: myopia-boundary-data
+#| include: false
+
+myopia_smol_formatted <-
+  myopia_formatted |>
+  select(`spherical equivalent refraction`, `axial length`, class)
+
+# Fit by R/demo-boundary.R in aml4td/myopia
+results_load("myopia_boundary")
+
+# Used in the section on cost-sensitive learning. TabICL can't use case weights, so
+# R/demo-fda.R in aml4td/myopia fits FDA models with and without them.
+results_load("myopia_fda")
+
+format_boundary_grid <- function(x) {
+  x |>
+    rename(
+      `spherical equivalent refraction` = spherical_equivalent_refraction,
+      `axial length` = axial_length
+    )
+}
+
+boundary_pred <- format_boundary_grid(boundary_pred)
+fda_plain_pred <- format_boundary_grid(fda_plain_pred)
+fda_cost_pred <- format_boundary_grid(fda_cost_pred)
+```
+
+::: {#fig-myopia-boundary}
+```{r}
+#| label: myopia-boundary
+#| echo: false
+#| fig-width: 4.8
+#| fig-height: 5.2
+#| warning: false
+#| out-width: 50%
+
+myopia_smol_formatted |>
+  ggplot(aes(`spherical equivalent refraction`, `axial length`)) +
+  geom_point(
+    aes(color = class),
+    alpha = 0.5,
+    shape = 16,
+    size = 2,
+    show.legend = FALSE
+  ) +
+  geom_tile(data = boundary_pred, aes(fill = .pred_yes), alpha = .1) +
+  geom_contour(
+    data = boundary_pred,
+    aes(z = .pred_yes),
+    breaks = 1 / 2,
+    col = "black"
+  ) +
+  scale_fill_gradient2(
+    low = class_cols[["no"]],
+    mid = "white",
+    high = class_cols[["yes"]],
+    midpoint = 0.5
+  ) +
+  scale_color_manual(values = class_cols) +
+  labs(fill = "Probability") +
+  theme(legend.position = "top")
+```
+
+TabICL predictions based on the myopia training set. Using the default probability cutoff of 50%, shown as the black contour, `r boundary_capture` of the `r sum(myopia_smol_formatted$class == "yes")` events are correctly predicted as events. 
+:::
+
+Before moving on to specific techniques, let's discuss a potential fallacy when events are rare: correctly predicting events at the expense of the overall project goals is often inappropriate. 
+
+## Imbalances Make Us Focus on Our Goals {#sec-imbalance-goals}
+
+Before starting model development, it is essential to consider how class balance affects the project goals. Often, because events are rare, the model's goal is to identify the precious events in a large dataset (such as in information retrieval), even at the cost of more false positives than we would ordinarily tolerate. In other words, finding the events is paramount, and other considerations, such as interpretability, inference, and explanation of predictions, are less important. This is often the case when the hard-class prediction is used in an automated system that takes only the qualitative prediction as input. For example, @apm discusses a model used for a high-performance computing grid to route computational jobs to the correct queue based on their execution time. The system only needs to know where to send the job, and measures of uncertainty, such as estimated probabilities for how long the job will take, play no role in the decision process. 
+
+A good example of such a project was worked on by one of the authors related to clinical trials of a Parkinson's Disease (PD) therapy. Patients with PD have issues with movement, including tremors, slowness, and physical instability. One problem with neurological diseases is that they might be misdiagnosed. For example, @meara1999accuracy show data where several other diseases may present as PD, such as gait apraxia or dementia preceding motor symptoms. 
+
+For clinical trials, this can be a major issue. If a patient is enrolled who **does not** have Parkinson's Disease, any therapy for PD will not show improvements. Most regulatory bodies require an "intention-to-treat" analysis of clinical trial data, in which every randomized patient is analyzed in the treatment group to which they were assigned, regardless of what is learned after entry [@montori2001intention;@gupta2011intention]. This means that results from misdiagnosed PD patients will count against the evaluation of how well the therapy works.
+
+For this reason, a project was started to determine whether an ML model could be trained on external patient data to predict which patients originally diagnosed with PD actually had PD based on longer-term follow-up data. An effective model would be used to create an exclusion criterion for entry to the trial: if we predict that there is sufficient evidence that they might not have PD, they should not be included in the study. Here, the event of interest is a patient who was diagnosed with PD but does not actually have the disease. Most diagnoses are correct, so these events are rare. Even so, the company was willing to accept erroneously excluding true PD patients (i.e., false positives) as long as they were extremely confident that only PD patients were enrolled. 
+
+Based on this, we would pursue an objective function that focused on finding events and did not require reporting well-calibrated probabilities^[The author's manager, a dogmatic Bayesian, strongly discouraged spending time on the project since there was no way to overcome the low event rate. In the end, it was immaterial; the initial clinical data showed that the drug was ineffective, and the whole project was canceled.]. The model would require significant clinical validation to demonstrate that our probability threshold for calling a patient "truly PD" meets its stated performance characteristics. Here, PR curves and Gain Charts would be paramount. 
+
+However, we may also need to understand why the model works or why a data point was predicted to belong to a specific class. Let's consider a separate problem also encountered in the pharmaceutical industry. The cytochrome P450 (a.k.a. "CYPs") enzyme family is a crucial component of cellular systems [@mcdonnell2013basic]. They are essential for breaking down substances external to the human body, such as drugs, fats, toxins, and other compounds. The family includes various enzymes that target different substrates. Many of the members of the CYP family are named with different suffixes, such as CYP1A2, CYP2C9, CYP2C19, and CYP3A4. 
+
+Some pharmaceuticals can alter the activity of specific CYP enzymes by either inhibiting or enhancing their effectiveness. A familiar example is the effect that grapefruit can have on some drugs, causing them to be metabolized much more slowly than expected so that the drug accumulates, perhaps leading to an accidental overdose, even when the correct dose is taken [@bailey2013grapefruit]. Unusual effects like these are generally classified as drug interactions. One member of the family, CYP3A4, is believed to be the primary metabolizer of drugs and is particularly important [@guengerich2008cytochrome;@pirmohamed2013drug]. 
+
+In pharmaceutical research and development, medicinal chemists are responsible for designing drugs; they propose and test different "formulas" that define candidate drugs. These drugs are evaluated using a battery of laboratory tests (called "assays") to measure a wide range of qualities. For example, a cancer drug might be evaluated to quantify how many tumor cells stay alive after exposure to drugs (using a cell viability assay). Assays also measure other characteristics, including potential toxicity, absorption, drug interactions, and so on. It is difficult to quantify the baseline rate of drug interactions, but it is definitely not near even odds (i.e., a prevalence near 50%). For example, published data on the CYP3A4 enzyme indicate that about 30% of the potential drugs inhibit CYP3A4 and may cause a harmful interaction. 
+
+When a chemist designs a potential new drug, they can input the chemical formula into a machine learning model to predict each characteristic of interest. Every time a laboratory assay measures something, those data are used as the outcome in an ML model
+
+It is reasonable to think of this problem as a "find the events" scenario, so we might want to optimize our model for the hard-class predictions. However, speaking from experience, this approach can be counterproductive when the model author has to explain bad news to the chemist whose favorite compound is flagged as risky. In this case, well-calibrated models are crucial for understanding the actual risk; our estimated probabilities should be consistent with the data in the wild to make an informed decision. 
+
+::: {.important-box}
+In other words, we should not confuse what we do to handle extreme frequencies with the idea that we should only care about finding important events. 
+:::
+
+These issues are important to consider because, for class imbalances, several approaches can be taken to mitigate the disparity in class frequencies. Some can undermine the accuracy of the predicted class probabilities (i.e., result in poor calibration). If we require a model that predicts useful probabilistic outputs, we would avoid some modeling techniques. 
+
+Additionally, we should decide which performance metrics matter most. We may need multiple metrics, including some to measure calibration (Brier scores^[Recall that the Brier score measures several characteristics of the model, including calibration and how well the classes are separated. An exact partition requires class probability estimates with replicates, which isn't often the case, although calibration can be approximated by grouping similar estimates (as in a calibration curve). We'll treat the Brier score as an imperfect measure of calibration.]), overall class separation (ROC curves), and/or the ability to detect events (PR curves). Additionally, evaluating hard-class predictions may require attention to sensitivity, specificity, recall, and other metrics. 
+
+These are all issues to consider in every modeling project. We emphasize this here because imbalances, especially extreme ones, substantially increase the difficulty.
+
+The next two sections will outline two general philosophies when modeling imbalanced data. The first is to accept the imbalance and model it as-is. We can utilize all the tools and methods previously discussed to create a model driven by performance statistics based on probabilistic predictions, such as log-loss or the area under the receiver operating characteristic curve. Once we have an appropriate model for these criteria, we can focus on adjusting the rule to produce optimal hard class predictions. 
+
+The second philosophy is to circumvent the imbalance by either removing it or making the performance metric aware that some training set points (e.g., the events) are more important than others. Both approaches bias the model away from the majority class.
+
+Both philosophies have advantages and disadvantages. Generally, if finding the events is the overriding goal, the second philosophy will likely be the best choice.   
+
+## Strategy 1: Accepting the State of Nature {#sec-imbalance-acceptance}
+
+In this case, we'll try to build ML models while generally ignoring the imbalance. The idea is to initially focus on optimizing metrics based on class probability estimates, such as the Brier score, cross-entropy, or the area under the ROC or PR curves. Once we have a model with good calibration and/or discrimination, we can focus on making the best hard-class predictions. We'll show the advantages and disadvantages of using this strategy. 
+
+To get started, we'll fit a subset of models to these data and generally follow the process outlined in the previous chapters. The myopia data require little to no preprocessing. There is a single pair of highly correlated predictors, but the model will handle multicollinearity when it is a concern. 
+
+```{r}
+#| label: myopia-glmnet-plain
+#| include: false
+
+# Tuned by R/model-glmnet.R in aml4td/myopia
+results_load("myopia_glmnet_res")
+
+myopia_glmnet_grid <-
+  myopia_glmnet_res |>
+  collect_metrics() |>
+  distinct(mixture, penalty)
+
+###
+
+myopia_glmnet_best <- select_best(myopia_glmnet_res, metric = "brier_class")
+myopia_glmnet_fit <- fit_best(myopia_glmnet_res)
+myopia_glmnet_main <-
+  myopia_glmnet_fit |>
+  tidy() |>
+  filter(estimate != 0 & !grepl("(_x_)|(Intercept)", term))
+myopia_glmnet_int <-
+  myopia_glmnet_fit |>
+  tidy() |>
+  filter(estimate != 0 & grepl("_x_", term))
+
+###
+
+myopia_glmnet_alt_brier <-
+  show_best(myopia_glmnet_res, metric = "brier_class", n = 50) |>
+  filter(mixture < 0.1) |>
+  slice_min(mean)
+
+myopia_glmnet_alt_best <-
+  myopia_glmnet_alt_brier |>
+  select(mixture, penalty, .config)
+
+myopia_glmnet_alt_fit <-
+  myopia_glmnet_res |>
+  extract_workflow() |>
+  finalize_workflow(myopia_glmnet_alt_best) |>
+  fit(myopia_train)
+
+myopia_glmnet_alt_main <-
+  myopia_glmnet_alt_fit |>
+  tidy() |>
+  filter(estimate != 0 & !grepl("(_x_)|(Intercept)", term))
+myopia_glmnet_alt_int <-
+  myopia_glmnet_alt_fit |>
+  tidy() |>
+  filter(estimate != 0 & grepl("_x_", term))
+
+###
+
+myopia_glmnet_mtr <- collect_metrics(myopia_glmnet_res) |>
+  inner_join(myopia_glmnet_alt_best |> select(.config), by = ".config")
+myopia_glmnet_ranges <-
+  myopia_glmnet_res |>
+  collect_metrics() |>
+  select(all_of(.get_tune_parameter_names(myopia_glmnet_res))) |>
+  map(range)
+
+glmn_brier_init <-
+  show_best(myopia_glmnet_res, metric = "brier_class") |>
+  slice(1) |>
+  pluck("mean")
+
+glmn_brier_final <-
+  myopia_glmnet_mtr$mean[myopia_glmnet_mtr$.metric == "brier_class"]
+
+glmn_brier_drop <- round(
+  (glmn_brier_final - glmn_brier_init) / glmn_brier_init * 100,
+  1
+)
+```
+
+```{r}
+#| label: myopia-mlp-plain
+#| include: false
+
+# Fit by R/model-mlp.R in aml4td/myopia
+results_load("myopia_mlp_res")
+
+myopia_mlp_best <- select_best(myopia_mlp_res, metric = "brier_class")
+myopia_mlp_mtr <- collect_metrics(myopia_mlp_res) |>
+  inner_join(myopia_mlp_best |> select(.config), by = ".config")
+myopia_mlp_pred <- collect_predictions(
+  myopia_mlp_res,
+  parameters = myopia_mlp_best,
+  summarize = TRUE
+)
+
+mlp_roc_curve <-
+  myopia_mlp_pred |>
+  roc_curve(class, .pred_yes)
+
+myopia_mlp_default <- closest_point(mlp_roc_curve)
+myopia_mlp_sensitive <- closest_point(mlp_roc_curve, "sensitivity", 0.95)
+
+myopia_mlp_ranges <-
+  myopia_mlp_res |>
+  collect_metrics() |>
+  select(all_of(.get_tune_parameter_names(myopia_mlp_res))) |>
+  map(range)
+```
+
+```{r}
+#| label: myopia-lgb-plain
+#| include: false
+
+# Fit by R/model-lgb.R in aml4td/myopia
+results_load("myopia_lgb_res")
+
+myopia_lgb_best <- select_best(myopia_lgb_res, metric = "brier_class")
+myopia_lgb_mtr <- collect_metrics(myopia_lgb_res) |>
+  inner_join(myopia_lgb_best |> select(.config), by = ".config")
+myopia_lgb_pred <- collect_predictions(
+  myopia_lgb_res,
+  parameters = myopia_lgb_best,
+  summarize = TRUE
+)
+
+lgb_roc_curve <-
+  myopia_lgb_pred |>
+  roc_curve(class, .pred_yes)
+
+myopia_lgb_default <- closest_point(lgb_roc_curve)
+myopia_lgb_sensitive <- closest_point(lgb_roc_curve, "sensitivity", 0.95)
+
+myopia_lgb_ranges <-
+  myopia_lgb_res |>
+  collect_metrics() |>
+  select(all_of(.get_tune_parameter_names(myopia_lgb_res))) |>
+  map(range)
+```
+
+```{r}
+#| label: myopia-ranger-plain
+#| include: false
+
+# Fit by R/model-rf.R in aml4td/myopia
+results_load("myopia_rf_res")
+
+myopia_rf_best <- select_best(myopia_rf_res, metric = "brier_class")
+myopia_rf_mtr <- collect_metrics(myopia_rf_res) |>
+  inner_join(myopia_rf_best |> select(.config), by = ".config")
+myopia_rf_pred <- collect_predictions(
+  myopia_rf_res,
+  parameters = myopia_rf_best,
+  summarize = TRUE
+)
+
+myopia_rf_roc_curve <-
+  myopia_rf_pred |>
+  roc_curve(class, .pred_yes)
+
+myopia_rf_default <- closest_point(myopia_rf_roc_curve)
+myopia_rf_sensitive <- closest_point(myopia_rf_roc_curve, "sensitivity", 0.95)
+
+myopia_rf_ranges <-
+  myopia_rf_res |>
+  collect_metrics() |>
+  select(all_of(.get_tune_parameter_names(myopia_rf_res))) |>
+  map(range)
+```
+
+```{r}
+#| label: myopia-rbe-plain
+#| include: false
+
+# Fit by R/model-rbe.R in aml4td/myopia
+results_load("myopia_rbe_res")
+
+myopia_rbe_best <- select_best(myopia_rbe_res, metric = "brier_class")
+myopia_rbe_mtr <- collect_metrics(myopia_rbe_res) |>
+  inner_join(myopia_rbe_best |> select(.config), by = ".config")
+myopia_rbe_pred <- collect_predictions(
+  myopia_rbe_res,
+  parameters = myopia_rbe_best,
+  summarize = TRUE
+)
+
+myopia_rbe_roc_curve <-
+  myopia_rbe_pred |>
+  roc_curve(class, .pred_yes)
+
+myopia_rbe_default <- closest_point(myopia_rbe_roc_curve)
+
+myopia_rbe_ranges <-
+  myopia_rbe_res |>
+  collect_metrics() |>
+  select(all_of(.get_tune_parameter_names(myopia_rbe_res))) |>
+  select(where(is.numeric)) |>
+  map(range)
+```
+
+```{r}
+#| label: myopia-icl
+#| include: false
+
+# Fit by R/model-tabicl.R in aml4td/myopia
+results_load("myopia_tabicl_res")
+
+myopia_tabicl_mtr <- collect_metrics(myopia_tabicl_res)
+myopia_tabicl_pred <- collect_predictions(
+  myopia_tabicl_res,
+  summarize = TRUE
+)
+
+tab_icl_roc_curve <-
+  myopia_tabicl_pred |>
+  roc_curve(class, .pred_yes)
+
+myopia_tabicl_default <- closest_point(tab_icl_roc_curve)
+myopia_tabicl_sensitive <- closest_point(tab_icl_roc_curve, "sensitivity", 0.95)
+```
+
+We tested six models. First, we used a regularized logistic regression with glmnet penalties. The predictors included main effects and all two-factor interactions. Penalty values ranging from 10<sup>`r min(log10(myopia_glmnet_ranges$penalty))`</sup> to 10<sup>`r max(log10(myopia_glmnet_ranges$penalty))`</sup> were evaluated with four mixtures that ranged from `r min(myopia_glmnet_ranges$mixture* 100)`% to `r max(myopia_glmnet_ranges$mixture* 100)`% Lasso. A regular grid of `r nrow(myopia_glmnet_grid)` candidates was used to optimize these parameters^[We use the original implementation of the glmnet model, which features a capability where, for a specific mixture value, a single model fit contains results for multiple penalty values. For this reason, we can evaluate a regular grid with  `r nrow(myopia_glmnet_grid)` candidates with only `r vctrs::vec_unique_count(myopia_glmnet_grid$mixture)` model fits, one for each mixture value. A regular grid exploits this feature, but a space-filling design would nullify this advantage.].
+
+Single-layer neural networks were evaluated and were tuned over: 
+
+::: {.columns}
+::::: {.column width="50%"}
+- The number of hidden units (`r min(myopia_mlp_ranges$hidden_units)` to `r max(myopia_mlp_ranges$hidden_units)`). 
+- The L<sub>2</sub> penalty (10<sup>`r min(log10(myopia_mlp_ranges$penalty))`</sup> to 10<sup>`r max(log10(myopia_mlp_ranges$penalty))`</sup>).
+- The learning rate (10<sup>`r min(log10(myopia_mlp_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(myopia_mlp_ranges$learn_rate))`</sup>).
+:::::
+
+::::: {.column width="50%"}
+- The batch size (`r min(myopia_mlp_ranges$batch_size)` to `r max(myopia_mlp_ranges$batch_size)` samples).
+- Momentum (`r min(myopia_mlp_ranges$momentum)` to `r max(myopia_mlp_ranges$momentum)`).
+:::::
+:::
+
+SGD was used to optimize the model for up to 100 epochs, with early stopping after 10 consecutive poor results. ReLU activation was used. 
+
+Boosted trees (via LightGBM) were also trained for up to 1,000 iterations, with early stopping after 10 consecutive poor iterations. The model was tuned over: 
+
+::: {.columns}
+::::: {.column width="50%"}
+- Tree depth (`r min(myopia_lgb_ranges$tree_depth)` to `r max(myopia_lgb_ranges$tree_depth)` splits). 
+- Amount of data needed for further splitting (`r min(myopia_lgb_ranges$min_n)` to `r max(myopia_lgb_ranges$min_n)` samples).
+:::::
+
+::::: {.column width="50%"}
+- The learning rate (10<sup>`r min(log10(myopia_lgb_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(myopia_lgb_ranges$learn_rate))`</sup>).
+- $m_{try}$ (`r min(myopia_lgb_ranges$mtry)` to `r max(myopia_lgb_ranges$mtry)` predictors).
+:::::
+:::
+
+Additionally, random forests with 2,000 classification trees were tuned over: 
+
+- Amount of data needed for further splitting (`r min(myopia_rf_ranges$min_n)` to `r max(myopia_rf_ranges$min_n)` samples).
+- $m_{try}$ (`r min(myopia_rf_ranges$mtry)` to `r max(myopia_rf_ranges$mtry)` predictors)..
+
+Next, a RuleFit model (@sec-cls-rule-fit) was optimized. The rules were created using 50 boosting iterations, requiring at least 5 samples for further splitting. The tuning parameters were: 
+
+::: {.columns}
+::::: {.column width="50%"}
+- The boosting implementation that generates the rules (xgboost, lightgbm, or catboost).
+- Tree depth (`r min(myopia_rbe_ranges$tree_depth)` to `r max(myopia_rbe_ranges$tree_depth)` splits). 
+- The learning rate (10<sup>`r min(log10(myopia_rbe_ranges$learn_rate))`</sup> to 10<sup>`r max(log10(myopia_rbe_ranges$learn_rate))`</sup>).
+:::::
+
+::::: {.column width="50%"}
+- Proportional $m_{try}$ (`r min(round(myopia_rbe_ranges$mtry * 100, 1))`% to `r max(round(myopia_rbe_ranges$mtry * 100, 1))`%).
+- The L<sub>1</sub> penalty (10<sup>`r min(log10(myopia_rbe_ranges$penalty))`</sup> to 10<sup>`r max(log10(myopia_rbe_ranges$penalty))`</sup>).
+:::::
+:::
+
+Finally, we evaluated a TabICL model (@sec-cls-foundational). It has no tuning parameters to optimize, and we used the default number of estimators.
+
+The RuleFit grid used a space-filling design of 20 candidates for the boosting parameters, crossed with 10 penalty values and the three boosting implementations, for a total of `r nrow(distinct(collect_metrics(myopia_rbe_res), .config))` candidates^[This is a much larger number of candidates compared to other models. Our RuleFit implementation evaluates three different boosting models at once, and this, combined with the sub-model trick for regularization, produces a larger number of evaluated models.]. The logistic regression used the regular grid described above, and the other tuned models used space-filling designs of 25 candidates. 
+
+@fig-myopia-plain-roundup shows the results of a Bayesian comparison (@sec-compare-resample-bayes) of the resampled Brier scores, using the chosen candidate for each model. The left panel shows the estimated Brier score for each model and its 90% credible interval. The right panel shows the probability that each model is worse than the one with the smallest estimate. The RuleFit model performed best, followed by TabICL and logistic regression, although their intervals overlap considerably. The tree ensembles and the neural network did not perform as well. Apart from TabICL, this may be because this dataset is better served by simpler models; the added complexity of large tree ensembles and neural networks likely leads to some overfitting. 
+
+```{r}
+#| label: fig-myopia-plain-roundup
+#| echo: false
+#| fig-width: 6
+#| fig-height: 3
+#| out-width: 80%
+#| fig-cap: "Cross-validated Brier scores for different modeling approaches without adjustments for class imbalance. The left panel shows the posterior estimates and credible intervals, and the right panel shows the probability that a model is worse than the best model."
+
+# Created by R/compare-plain.R in aml4td/myopia
+results_load("myopia_plain_compare")
+
+# The plot has two panels; only the first one is on the Brier score scale
+plain_compare_plot <- autoplot(plain_compare_res)
+plain_compare_plot[[1]] <- plain_compare_plot[[1]] + labs(x = "Brier Score")
+plain_compare_plot
+```
+
+The best RuleFit candidate used `r myopia_rbe_best$method` to create the rules, with a tree depth of `r myopia_rbe_best$tree_depth`, a learning rate of 10<sup>`r round(log10(myopia_rbe_best$learn_rate), 2)`</sup>, and an L<sub>1</sub> penalty of 10<sup>`r round(log10(myopia_rbe_best$penalty), 2)`</sup>. With this tree depth, each rule is a single split of one predictor. Since RuleFit also includes the original predictors, the result is a penalized logistic regression with ordinary linear terms and a few simple threshold effects. This model is another example of a simpler model working well for these data. 
+
+The regularized logistic regression model also did well, but requires some discussion. @fig-myopia-logistic illustrates the relationship between the tuning parameters and the Brier score. We can see that while the numerically best results are achieved with `r round(myopia_glmnet_best$mixture * 100, 0)`% Lasso regularization and a penalty of 10<sup>`r min(log10(myopia_glmnet_best$penalty))`</sup>, several other combinations yield nearly equivalent metrics. The model fitted on the entire training set could have a maximum of `r max_num_terms` model coefficients (apart from the intercept) since there are `r num_pred` main effects and `r choose(num_pred, 2)` possible two-way interactions. However, the Lasso model can remove predictors, and the fitted model contains only `r nrow(myopia_glmnet_main)` main effects and `r nrow(myopia_glmnet_int)` interactions. For a model used purely for prediction, this is not a terrible situation. However, the lack of main effects is troubling, since the model includes interaction terms with no corresponding main effects. This is inconsistent with the heredity principle discussed in @sec-interactions-principles and suggests that these interactions are unlikely to be real. 
+
+To address this, we can choose a different tuning parameter candidate. If we use _no_ Lasso regularization, the model will contain all parameters, but regularizes some of them to be close to zero. This ensures that all interaction terms have corresponding main effects in the model. Taking this approach, the penalty associated with the smallest Brier score is 10<sup>`r min(log10(myopia_glmnet_alt_best$penalty))`</sup>. For this model, the resampling estimate of the Brier score is `r signif(myopia_glmnet_alt_brier$mean, 3)`, which is `r glmn_brier_drop`% worse than the original choice, but still very good when compared to the other models. This is the logistic regression candidate used in @fig-myopia-plain-roundup and @tbl-plain-metrics. 
+
+```{r}
+#| label: fig-myopia-logistic
+#| echo: false
+#| out-width: 60%
+#| fig-width: 6
+#| fig-height: 4
+#| fig-cap: "The performance profile for the two logistic regression tuning parameters (without adjustments for the class imbalance)."
+
+autoplot(myopia_glmnet_res, metric = "brier_class") +
+  theme(legend.position = "top") +
+  labs(y = "Resampled Brier Score")
+```
+
+Since the RuleFit model had the best results, we'll focus it going forward. @fig-myopia-rulefit shows its tuning results and some diagnostics. The top panel shows that candidates with small penalties tended to perform poorly unless the trees had a single split. The best candidates used these very simple trees with moderate penalties. 
+
+The diagnostic plots are constructed by obtaining assessment-set predictions across the `r nrow(myopia_rs)` resamples. Note that since repeated cross-validation was used, each training set point has five replicates in the held-out data, totaling `r format(nrow(myopia_train) * 5, big.mark = ",")` rows across all resamples. To create the calibration and ROC curves, the five predictions for each training set point are averaged so that we have a set of `r nrow(myopia_train)` rows of predictions. Please note that these are approximate and may differ from the performance statistics generated by resampling. For example, @fig-myopia-rulefit shows a single curve while the resampled ROC AUC is the average of `r nrow(myopia_rs)` ROC curves created with 10% of the training set. Despite this, the visualizations can help us characterize the quality of the fit and detect any significant issues in the predictions. 
+
+```{r}
+#| label: fig-myopia-rulefit
+#| echo: false
+#| out-width: 80%
+#| fig-width: 8
+#| fig-height: 7
+#| fig-cap: "Results of the RuleFit model optimization (without adjustments for the class imbalance). The top plot shows performance profiles across the penalty; each line represents a different set of boosting parameters. Underneath are the calibration and ROC curves for the best candidate. The solid blue point on the ROC curve corresponds to the default cutoff. The pooled averaged holdout predictions were used to compute the visualizations in the bottom row."
+
+myopia_rbe_profile <-
+  myopia_rbe_res |>
+  collect_metrics() |>
+  filter(.metric == "brier_class") |>
+  mutate(boosting = paste(mtry, tree_depth, learn_rate)) |>
+  ggplot(aes(penalty, mean, col = tree_depth, group = boosting)) +
+  geom_line(alpha = 3 / 4) +
+  geom_point(cex = 1) +
+  facet_wrap(~method) +
+  scale_x_log10(labels = label_log()) +
+  scale_color_viridis_c(option = "A", direction = -1, end = 0.9) +
+  labs(
+    x = "Penalty",
+    y = "Resampled Brier Score",
+    col = "Tree Depth"
+  ) +
+  theme(legend.position = "top")
+
+myopia_rbe_cal <-
+  myopia_rbe_pred |>
+  cal_plot_windowed(class, .pred_yes, step_size = 0.05, window_size = 0.2) +
+  labs(title = "Calibration Curve")
+
+myopia_rbe_roc <-
+  autoplot(myopia_rbe_roc_curve) +
+  geom_point(
+    data = myopia_rbe_default,
+    aes(x = 1 - specificity, y = sensitivity),
+    cex = 4,
+    col = "blue"
+  ) +
+  labs(title = "ROC Curve", y = "Sensitivity", x = "1 - Specificity")
+
+myopia_rbe_profile / (myopia_rbe_cal + myopia_rbe_roc)
+```
+
+The calibration curve is fairly good fo the majority of the probability range. The curve deviates from the diagonal line for some of the largest probabilities. However, the shaded 90% confidence intervals show that variation around the curve is very large there, largely due to the few samples with high probabilities of myopia. 
+
+The ROC curve is fairly unremarkable. The visualization shows that the default 50% threshold for converting the probabilities to hard "yes/no" predictions is somewhat problematic. The sensitivity at this cutpoint is very poor (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "sensitivity"] * 100, 1)`%), while specificity is exquisite (`r round(myopia_rbe_mtr$mean[myopia_rbe_mtr$.metric == "specificity"] * 100, 1)`%). This is fairly common for class imbalances, and it is a consequence of the cutoff more than a flaw in the model. Since the event rate is low and the classes overlap, very few children have an estimated probability of myopia above 50%, so the default rule rarely predicts an event. Even a perfectly calibrated model would behave this way. The sensitivity and specificity shown here are a single point on the ROC curve; other cutoffs give different trade-offs between the two. 
+
+We quantified performance using a variety of methods. @tbl-plain-metrics shows several statistics for both hard and soft prediction types. When assessing class probability estimates, the Brier scores for each model are acceptably low, and most areas under the ROC curves are objectively large. The areas under the precision-recall curves are mediocre, with the largest possible value being 1.0 and poor values are below `r signif(mean(myopia_train$class == "yes"), digits = 3)`. 
+
+::: {.columns}
+::::: {.column width="5%"}
+:::::
+
+::::: {.column width="90%"}
+::::::: {#tbl-plain-metrics}
+```{r}
+#| label: plain-metrics
+#| echo: false
+
+mtr_labs <- c(
+  "Brier Score",
+  "ROC AUC",
+  "PR AUC",
+  "Binomial Log Loss",
+  "Accuracy",
+  "Kappa",
+  "Sensitivity",
+  "Specificity"
+)
+
+plain_metric_table <-
+  bind_rows(
+    myopia_glmnet_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "Logistic Regression (glmnet)"),
+    myopia_mlp_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "Neural Network"),
+    myopia_rf_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "Random Forest"),
+    myopia_rbe_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "RuleFit"),
+    myopia_tabicl_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "TabICL"),
+    myopia_lgb_mtr |>
+      select(Metric = .metric, Estimate = mean) |>
+      mutate(Model = "Boosted Tree")
+  ) |>
+  filter(Metric != "mn_log_loss") |>
+  mutate(
+    Metric = case_when(
+      Metric == "accuracy" ~ "Accuracy",
+      Metric == "kap" ~ "Kappa",
+      Metric == "roc_auc" ~ "ROC AUC",
+      Metric == "brier_class" ~ "Brier Score",
+      Metric == "mn_log_loss" ~ "Binomial Log Loss",
+      Metric == "pr_auc" ~ "PR AUC",
+      Metric == "sensitivity" ~ "Sensitivity",
+      Metric == "specificity" ~ "Specificity",
+      TRUE ~ Metric
+    ),
+    Metric = factor(Metric, levels = mtr_labs)
+  ) |>
+  pivot_wider(id_cols = Model, names_from = Metric, values_from = Estimate) |>
+  arrange(`Brier Score`)
+
+gt(plain_metric_table) |>
+  fmt_number(
+    columns = c(`ROC AUC`, `PR AUC`, `Brier Score`, Kappa),
+    n_sigfig = 3
+  ) |>
+  fmt_percent(columns = c(Accuracy, Sensitivity, Specificity), decimals = 1) |>
+  cols_move_to_start(`Brier Score`) |>
+  tab_spanner(
+    "Hard Class Prediction Metrics",
+    columns = c(Accuracy, Sensitivity, Specificity, Kappa)
+  ) |>
+  tab_spanner(
+    "Probability Prediction Metrics",
+    columns = c(`ROC AUC`, `PR AUC`, `Brier Score`)
+  )
+```
+
+Resampled performance metrics for the chosen candidates across different models. The models were optimized based on the Brier score. The logistic regression results are for the best model without Lasso regularization. These metrics differ slightly from those shown in @fig-myopia-plain-roundup, which used Bayesian methods to estimate the Brier scores. 
+:::::::
+:::::
+
+::::: {.column width="5%"}
+:::::
+:::
+
+The hard class predictions in @tbl-plain-metrics use the default 50% probability cutoff. A few of the models have accuracies that are larger than the rate that the majority class occurs in the training set (`r round(mean(myopia_train$class == "no") * 100, 1)`%). The Kappa statistics indicate a significant signal in the models for predicting qualitative class membership. However, with this cutoff, the model is effectively useless at predicting which people are myopic, as the best possible sensitivity is `r round(max(plain_metric_table$Sensitivity) * 100, 1)`%. 
+
+### Threshold Optimization {#sec-imbalance-threshold-opt}
+
+If we are satisfied with the model's ability to discriminate between classes (as evidenced by the ROC curve) and that the probabilities are sufficiently calibrated, we can address the sensitivity problem by selecting an appropriate probability threshold. As with most optimization problems, we require an objective function to make the best decision regarding this tuning parameter. There are a few ways we can approach the problem: 
+
+1. Given what we know about how the model will be used, we could define specific costs for false negatives and false positives (with correctly predicted classes having zero cost). Using these values, we can choose a threshold that minimizes the decision cost. This is similar to a weighted confusion-matrix loss approach. 
+2. Seek a constrained optimization. For example, we can try to maximize sensitivity while constraining specificity to an acceptable level. The ROC curve provides the basis for these calculations, as it includes sensitivity and specificity across thresholds. 
+3. Optimize an existing composite score that captures the right balance of sensitivity and specificity. The Matthews correlation coefficient and F-statistics are examples of such metrics. 
+4. Use a multiparameter optimization method, such as desirability functions from @sec-cls-multi-objectives, to define a jointly acceptable result (i.e., overall desirability). This would enable us to consider multiple performance metrics, as well as other variables, in the decision-making process. 
+
+We'll focus on the first two options. 
+
+To choose the threshold using a custom cost metric (the first option in the list above), we would have to determine an appropriate cost structure for false positives and false negatives, usually based on the consequences of either error. For our myopia example, this is a somewhat subjective choice that depends on some context-specific rationale. In other cases, the costs might be analytically calculated as a function of monetary costs [@zadrozny2001learning]. @fig-class-cost shows examples of RuleFit cost curves when the false-positive cost is fixed at 1.0 and the cost of a false negative varies in severity. The y-axis is the mean of the cost values averaged across the `r nrow(myopia_rs)` assessment sets. 
+
+When the class probability estimates are well calibrated, there is a theoretical answer [@elkan2001foundations]. Let $\mathbb{c}_{j|k}$ be the cost of predicting class $j$ for a sample that is truly class $k$ (we'll return to this notation in @sec-cost-sensitive-learning), and let the event be the first class. Suppose correct predictions have no cost, so that $\mathbb{c}_{1|2}$ is the cost of a false positive and $\mathbb{c}_{2|1}$ is the cost of a false negative. For sample $i$ with predictors $\boldsymbol{x}_i$, denote $\pi_i$ as the true (posterior) probability of the event. Predicting an event has an expected cost of $(1 - \pi_i)\,\mathbb{c}_{1|2}$, and predicting a non-event has an expected cost of $\pi_i\,\mathbb{c}_{2|1}$. The first is smaller when the probability is greater than a threshold value: 
+
+$$
+\pi_i \ge t^* = \frac{\mathbb{c}_{1|2}}{\mathbb{c}_{1|2} + \mathbb{c}_{2|1}}
+$$ {#eq-cost-threshold}
+
+In practice, we don't know $\pi_i$ and estimate it with $\hat{p}_{i1}$, so this threshold assumes that the model is sufficiently well-calibrated. If the two errors are equally costly, $t^* = 1/2$, which is the default probability cutoff. 
+
+```{r}
+#| label: myopia-rbe-threshold
+#| include: false
+
+# Tuned by R/model-rbe-threshold.R in aml4td/myopia
+results_load("myopia_rbe_threshold_res")
+
+thresholds <-
+  myopia_rbe_threshold_res |>
+  collect_metrics() |>
+  distinct(threshold) |>
+  pull(threshold)
+
+myopia_rbe_threshold_pred <-
+  myopia_rbe_threshold_res |>
+  collect_predictions(summarize = FALSE) |>
+  filter(near(penalty, myopia_rbe_best$penalty))
+```
+
+```{r}
+#| label: fig-class-cost
+#| echo: false
+#| out-width: 60%
+#| fig-width: 6
+#| fig-height: 4
+#| fig-cap: "Cost curves when the cost of a correct prediction is zero, the cost of a false positive is 1.0, and the cost of a false negative varies."
+
+costs <- c(2, 5, 10, 15)
+
+for (i in seq_along(costs)) {
+  tmp <-
+    myopia_rbe_threshold_pred |>
+    mutate(
+      cost_val = costs[i],
+      .pred_class = if_else(.pred_yes >= threshold, "yes", "no"),
+      .pred_class = factor(.pred_class, levels = c("yes", "no")),
+      cost = case_when(
+        class == "yes" & .pred_class == "no" ~ cost_val,
+        class == "no" & .pred_class == "yes" ~ 1.0,
+        TRUE ~ 0.0
+      )
+    ) |>
+    summarize(
+      cost = mean(cost),
+      .by = c(id, id2, threshold, cost_val)
+    )
+
+  if (i == 1) {
+    cost_mtr <- tmp
+  } else {
+    cost_mtr <- bind_rows(cost_mtr, tmp)
+  }
+}
+
+cost_mean_mtr <-
+  cost_mtr |>
+  summarize(
+    num = sum(!is.na(cost)),
+    cls_cost = mean(cost),
+    std_err = sd(cost) / sqrt(num),
+    .by = c(threshold, cost_val)
+  )
+
+cost_best_mtr <-
+  cost_mean_mtr |> slice_min(cls_cost, by = c(cost_val))
+
+# Empirical and theoretical (false-positive cost of 1.0) thresholds for the text
+cost_thresholds <-
+  cost_best_mtr |>
+  slice_min(threshold, by = cost_val, with_ties = FALSE) |>
+  arrange(cost_val) |>
+  mutate(theory = 1 / (1 + cost_val))
+cost_empirical_txt <-
+  cli::format_inline("{paste0(round(cost_thresholds$threshold * 100), '%')}")
+cost_theory_txt <-
+  cli::format_inline("{paste0(round(cost_thresholds$theory * 100, 1), '%')}")
+
+cost_mean_mtr |>
+  ggplot(aes(threshold, col = format(cost_val))) +
+  geom_point(aes(y = cls_cost), alpha = 1) +
+  geom_line(aes(y = cls_cost), alpha = 1) +
+  geom_point(data = cost_best_mtr, aes(y = cls_cost), cex = 3) +
+  labs(x = "Probability Threshold", y = "Mean Cost", col = "Cost of FN") +
+  scale_x_continuous(labels = label_percent()) +
+  scale_color_manual(
+    values = c("#c3cf88", "#ABDDA4FF", "#66C2A5FF", "#3288BDFF")
+  ) +
+  theme(legend.position = "top")
+```
+
+The figure shows that increasing the cost of a false negative yields smaller thresholds, since calling more children myopic avoids the more expensive error. All of the curves converge as the threshold approaches zero, where every child is predicted to be myopic and only false positives remain. The thresholds with the smallest estimated cost were `r cost_empirical_txt`, compared to `r cost_theory_txt` from @eq-cost-threshold. The agreement is reasonable given that the curves are fairly flat near their minimums and that there are only a handful of events in each assessment set. When the probabilities are well calibrated, the theoretical value is a more stable choice than the empirical minimum. 
+
+::: {.important-box}
+It is important to realize that this strategy only optimizes the probability threshold. The model fit (e.g., slope and intercept parameter estimates) has not been affected by the cost function.  In the next section, we will consider cost as the objective function that the model uses during training in @sec-cost-sensitive-learning. 
+:::
+
+Moving on to constrained optimization, when choosing a threshold using an ROC curve, an immediate question arises: "Which data should be used to compute the ROC curve?" _Preferably_, the cutoff selection should use different data than the data used to fit the model. For example, diagnostic tests that require approval from a government agency (e.g., the Food and Drug Administration in the US) require a different data set to set the threshold. However, this may not be feasible if there is not enough data or the resources to acquire it. If we can't hold out another data set, we can use the assessment sets generated during resampling^[Or a validation set if multiple resamples are not used.]. There are at least two different approaches. 
+
+- **Option 2A - _post hoc_ pooling**: After we have resampled our model configurations, we can pool the assessment set predictions for the best candidate. This ROC curve is computed based on the overall existing class probability estimate values. This approach generated the visualizations in @fig-myopia-rulefit. 
+
+- **Option 2B - threshold tuning**: During model tuning, we treat the probability threshold as a tuning parameter and include it in the grid search. For each threshold in the grid, conditional on the other tuning parameters, we obtain resampling estimates of sensitivity and specificity. We then use these points to create an ROC curve. 
+
+The primary difference between these approaches lies in data usage: do we compute one large ROC curve from pooled data or an ROC curve from resampled statistics? Statistically, the latter is more appropriate, but either might produce acceptable results.
+
+Note that there are a few options when we treat the threshold as a tuning parameter. A one-stage approach would include the threshold along with any other tuning parameters and use a single grid for all^[When adding the threshold to the optimization grid, it might be helpful to start with a space-filling design and _cross_ it with a vector of thresholds. This gives us data on the thresholds for each candidate point. This approach has minimal overhead, as the thresholding computations occur after preprocessing and model fitting. For example, if an initial grid with 25 points is crossed with 10 threshold values,  there are still only 25 model configurations to train, which takes the longest time to compute.]. However, recall that the choice of this parameter does not affect any probability-based metrics, such as the Brier score, log-loss, or the area under the ROC curve. Instead, we could use a two-stage approach: optimize the non-threshold parameters to find their best values, then use a one-dimensional grid to find the best threshold (based on metrics appropriate for hard class predictions). We took this approach here: `r length(thresholds)` threshold values ranging from `r round(min(thresholds) * 100, 1)`% to `r round(max(thresholds) * 100, 1)`% defined the second-stage grid. 
+
+```{r}
+#| label: fig-myopia-two-roc
+#| echo: false
+#| out-width: 50%
+#| fig-width: 4.5
+#| fig-height: 4.7
+#| fig-cap: "Two approaches for optimizing the probability threshold via the ROC curve. Both curves use the RuleFit model's resampling results. the dotted line indicates 80% sensitivity."
+
+myopia_rbe_threshold_roc <-
+  myopia_rbe_threshold_res |>
+  collect_metrics(type = "wide") |>
+  filter(near(penalty, myopia_rbe_best$penalty)) |>
+  select(threshold, sensitivity, specificity) |>
+  bind_rows(
+    tribble(
+      ~threshold , ~sensitivity , ~specificity ,
+               0 ,            1 ,            0 ,
+               1 ,            0 ,            1
+    )
+  )
+
+roc_tradeoff <-
+  myopia_rbe_threshold_roc |>
+  filter(specificity >= 0.8) |>
+  slice_max(sensitivity) |>
+  mutate(
+    prevalence = mean(myopia_df$class == "yes"),
+    ppv = (sensitivity * prevalence) /
+      ((sensitivity * prevalence) +
+        ((1 - specificity) * (1 - prevalence))),
+    npv = (specificity * (1 - prevalence)) /
+      (((1 - sensitivity) * prevalence) +
+        ((specificity) * (1 - prevalence)))
+  )
+
+myopia_rbe_threshold_roc |>
+  mutate(Method = "Threshold Tuning") |>
+  bind_rows(
+    myopia_rbe_roc_curve |>
+      select(.threshold, sensitivity, specificity) |>
+      mutate(Method = "post hoc Pooling")
+  ) |>
+  ggplot(aes(1 - specificity, sensitivity, col = Method)) +
+  geom_hline(yintercept = 0.8, lty = 3) +
+  geom_step(direction = "vh", linewidth = 0.8) +
+  coord_obs_pred() +
+  theme(legend.position = "top") +
+  labs(color = NULL) +
+  scale_color_manual(values = c("#8785B2FF", "#DABD61FF"))
+```
+
+For the RuleFit model, @fig-myopia-two-roc shows the ROC curves for both schemes. The curves significantly overlap for these data. Note that the curve associated with a second-stage grid contains `r nrow(myopia_rbe_threshold_roc) - 2` unique points since it is based on the values used in our second-stage grid. The curve for the _post hoc_ pooling method has `r nrow(myopia_rbe_roc_curve) - 2` points, which represents how many unique predicted probabilities are contained in the _post hoc_ data pool^[However, recall that with repeated cross-validation, there are `r nrow(myopia_rbe_roc_curve) - 2` unique probability _averages_.]. 
+
+Using either method to construct the ROC curve allows us to trade off sensitivity and specificity. For example, if we want to maximize sensitivity while keeping specificity at least 80%, the curve produced by threshold tuning indicates that the cutoff should be `r round(roc_tradeoff$threshold * 100, 1)`%. The estimated statistics associated with this value are a sensitivity of `r round(roc_tradeoff$sensitivity * 100, 1)`% and a specificity of `r round(roc_tradeoff$specificity * 100, 1)`%. 
+
+This overall approach involves finding a suitable ML model that does not allow class imbalance to alter our methodology, while deferring cutoff selection until the end of the process. This approach can lead to a well-calibrated model that appropriately classifies new samples according to our needs. The downside becomes apparent when trying to explain individual results to the model's consumers. 
+
+For our myopia example, suppose we predict a 20% probability of myopia for a patient. The conversation with the patient might sound something like
+
+> "We estimate that your child has a 20% chance of being severely nearsighted and, based on this, we would give them a diagnosis of myopia." 
+
+It is natural for someone to find the diagnosis counterintuitive since they are probably comparing the probability to the natural 50% threshold. It might lead the parent to ask: 
+
+> "That probability seems pretty low to make that diagnosis. Is that a mistake?"
+
+The non-technical response could be:
+
+> "We think that the diagnosis is appropriate because the overall chances of being myopic are low, and we have determined that our cutoff for making the diagnosis (`r round(roc_tradeoff$threshold * 100, 1)`%) gives us the most effective results."
+
+Of course, this is paraphrasing, but the hypothetical conversation illustrates the potential confusion.
+
+This seeming disconnect can worsen as the prevalence decreases. For very rare events (i.e., < 5%), the cutoff associated with the sensitivity-specificity trade-off can be very small, perhaps less than 1%. This is the price paid for having probability estimates that are consistent with the rate at which the event occurs in the wild. 
+
+To summarize,  this section has focused on:
+
+1. Building well-calibrated classifiers with no regard for the imbalance, then
+2. Optimizing the probability threshold to produce hard-class predictions for our sensitivity and specificity goals. 
+
+Next we focus on direct methods for combating the imbalance. 
+
+## Strategy 2: Correcting the Imbalance {#sec-imbalance-correction}
+
+In the previous section, the only operation used to account for the small minority class was optimizing the probability threshold _after_ the model was chosen. In this section, we'll consider several methods for actively addressing the imbalance during model optimization. The two primary classes of techniques are: 
+
+- Changing the composition of the training set data.
+- Upweighting the minority class's effect on the objective function.
+
+As we'll see, these can profoundly affect class probability estimates (both good and bad). These techniques are also most effective when the model's primary goal is to identify events in new data. 
+
+### Sampling and Synthesis Techniques {#sec-sampling-synthesis}
+
+One strategy for addressing a class imbalance is to eliminate it in the training set by adding or removing rows, depending on the class. A "sampling" method would remove existing rows from the data (likely from the majority class) to even the class frequencies. The removal may be random or based on characteristics of the existing data. Other sampling methods can oversample existing minority data. "Synthesis" methods invent new rows of the data in a way that makes them similar to or consistent with existing examples from the same class. 
+
+Regardless of the method used, rebalancing occurs only on the data used to train the model. If we are within a resampling loop, the analysis sets are affected, but the assessment sets are not. If we are going to fit a model to the entire data set, the training set is rebalanced, but the test set^[And validation set, if any] is unaffected. The reason is that the data used to measure how well the models work should be drawn from the same population the models will eventually be used to predict. Rebalancing tools deliberately bias the training set so that it differs from the population being predicted. 
+
+Note that all the techniques mentioned here should be considered as yet another preprocessing method. As such, it is in the interest of the modeler to resample the models and include these steps **within the resampling process**. It would be inappropriate to apply a technique such as downsampling and then resample the data. Since these methods involve randomness, we need to account for it in our performance statistics. 
+
+Also, it is unclear where these techniques should fit in the preprocessing order. This likely depends on what other operations are planned for the data. For example, if downsampling is used, apply a zero-variance filter after the sample size is reduced. 
+
+We'll describe each technique in the context of its use to modify the training set (or the analysis set when resampling). However, for models that resample the data, such as bagging or random forests, these tools could also be applied within each model's internal resamples. For example, our first technique described below _downsamples_ the majority class to reduce its size. A random forest model could do the same by using a stratified bootstrap sample that produces the same number of data points for each class [@chen2004using]. @chawla2003smoteboost and @galar2011review provide similar examples. This depends on the implementation, but it may be advantageous because the sampling/synthesis methods are applied repeatedly, which can reduce model variance by exposing it to more unique data points. 
+
+#### Downsampling {#sec-downsampling}
+
+```{r}
+#| label: myopia-down-data
+#| include: false
+
+myopia_down_formatted <-
+  recipe(class ~ ., data = myopia_train) |>
+  step_downsample(class) |>
+  prep() |>
+  bake(new_data = NULL)
+
+# Created by R/demo-sampled.R in aml4td/myopia; the app below uses the same file
+results_load("myopia_sampled")
+```
+
+This approach is straightforward: every class with more data than the minority class is randomly sampled, ensuring all classes have the same number of training-set points. The minority class stays the same. For our myopia data, the majority class is randomly reduced from `r sum(myopia_train$class == "no")` to `r sum(myopia_down_formatted$class == "no")` patients. @fig-myopia-subsampling shows an example with two predictors, including how the TabICL class boundary changes with the reduced dataset. These are the same two predictors used in @fig-myopia-boundary. The left facet shows the original training set, the right facet shows the modified version, and the same class boundary (fit to the modified data) is drawn in both. With downsampling, the boundary remains close to a vertical line but has shifted right relative to the one from the original training set, capturing more events with the default 50% cutoff (at the expense of increased false positives). 
+
+::: {#fig-myopia-subsampling}
+::::: {.figure-content}
+```{shinylive-r}
+#| label: fig-subsampling
+#| out-width: "80%"
+#| viewerHeight: 600
+#| standalone: true
+
+library(shiny)
+library(bslib)
+library(ggplot2)
+library(dplyr)
+library(munsell)
+library(scales)
+
+source("https://raw.githubusercontent.com/aml4td/website/main/R/shiny-setup.R")
+source(
+  "https://raw.githubusercontent.com/aml4td/website/main/R/shiny-myopia-sampling.R"
+)
+
+app
+```
+:::::
+
+The effect of a few sampling and synthesis techniques on two of the predictors in the myopia training set (the spherical equivalent refraction and the axial length). The class boundary is from a TabICL model fit to the modified data and is based on a 50% probability cutoff.
+:::
+
+Besides rebalancing, downsampling also speeds up training. The downside is that important information might be lost in the majority class(es) due to random sampling. This diminishes the influence of the majority class and creates a smaller training set. Another effect is that our models tend to be more simplistic, as the reduced data cannot support excessive complexity. Finally, reducing the training set can impede effective in-context learning that tabular foundational models rely on (as we'll see below). 
+
+#### Upsamping {#sec-upsampling}
+
+Upsampling creates random replicates of the minority class(es) so all classes have the same frequency in the training set. This increases the training set, sometimes by significant amounts, so training time can become excessive for some models. There is also the issue of having a potentially large number of replicates for each minority^[If there are more than two classes, you can substitute "non-majority" class here.] class value in the original training set. For example, for models such as random forests that use bootstrap samples to fit models, we could have even more replicates of these data points. Another complication arises when a model such as _K_-nearest neighbors is used: all of the nearest neighbors of a point might be that same point. 
+
+Upsampling is probably the least used of these techniques due to these issues. 
+
+#### SMOTE {#sec-smote}
+
+The Synthetic Minority Oversampling Technique (SMOTE) combines random sampling with the creation of novel data points, which are fusions and/or perturbations of existing points. There are a few flavors of this method, but we'll focus on the original technique by @chawla2002smote where all predictors are required to be numeric. 
+
+For each data point in the minority class, compute its K-nearest neighbors within that class. Since this relies on distances between points, the predictors should be in the same units (e.g., normalized) beforehand. To create a new artificial data point, we select a minority class point at random ($\boldsymbol{x}_i$) as well as one of its neighbors ($\boldsymbol{x}_{i'}$). We compute the difference between the chosen neighbor and the original data point, $\boldsymbol{\delta} = \boldsymbol{x}_{i'} - \boldsymbol{x}_i$, and a single uniform random number $u \sim U(0, 1)$. The new point is $\boldsymbol{x}^* = \boldsymbol{x}_i + u\boldsymbol{\delta}$. Essentially, SMOTE draws a line segment between the selected point and its chosen neighbor, then randomly places the new sample on it^[The pseudo-code in @chawla2002smote generates a separate random number for each predictor, which would place the new point anywhere inside the hyperrectangle defined by the two points. However, the text and the worked example in that paper use a single random number, as does the implementation that we use, so new points fall on the line segment.]. The user of nearest neighbors means that the predictors should be standardized via center/scaling or other means. 
+
+@fig-smote-rose illustrates the process using a selected point (large red circle) in the northwest portion of the previously shown overall predictor space. A neighbor was selected below and to the right of the original point (large red square). The dashed line shows where newly synthesized points can be placed, and twenty examples are shown (open circles). 
+
+```{r}
+#| label: fig-smote-rose
+#| echo: false
+#| out-width: 80%
+#| fig-width: 7
+#| fig-height: 3.5
+#| warning: false
+#| fig-cap: "Demonstrations of how SMOTE and ROSE synthesize new samples. The chosen point is the large red circle, and SMOTE's selected nearest neighbor is the large red square. The ellipses in panel (b) are the 50%, 75%, 90%, and 99% probability contours of the Gaussian kernel centered on the chosen point. Twenty points are synthesized for each panel."
+
+train_minority <-
+  myopia_smol_formatted |>
+  filter(class == "yes")
+
+scaled_train <-
+  recipe(class ~ ., data = myopia_smol_formatted) |>
+  step_normalize(all_predictors()) |>
+  prep() |>
+  bake(new_data = NULL)
+
+scaled_train_minority <-
+  scaled_train |>
+  filter(class == "yes")
+
+neighbors <- 5
+selected_neighbor <- 4
+selected_ind <- 38
+num_synth <- 20
+num_pred <- 2
+hmult <- 1 / 2
+
+graph <- nn2(
+  scaled_train_minority |> select(-class) |> as.matrix(),
+  k = neighbors
+)
+
+train_minority_nn <-
+  train_minority |>
+  slice(graph$nn.idx[selected_ind, ])
+
+train_minority_nn_sel <-
+  train_minority |>
+  slice(graph$nn.idx[selected_ind, selected_neighbor])
+
+train_minority_example <-
+  train_minority |>
+  slice(selected_ind)
+
+# ------------------------------------------------------------------------------
+# ROSE example
+
+n <- sum(myopia_smol_formatted$class == "yes")
+yes_ind <- which(myopia_smol_formatted$class == "yes")
+yes_pred <- myopia_smol_formatted |> filter(class == "yes") |> select(-class)
+ids.generation <- rep(selected_ind, num_synth)
+
+set.seed(282)
+cons.kernel <- (4 / ((num_pred + 2) * n))^(1 / (num_pred + 4))
+H <- hmult * cons.kernel * diag(apply(yes_pred, 2, sd), num_pred)
+rose_synth <- matrix(rnorm(num_synth * num_pred), num_synth, num_pred) %*% H
+rose_synth <- as_tibble(rose_synth + yes_pred[ids.generation, ])
+point_center <- as.numeric(yes_pred[ids.generation[1], 1:2])
+
+# ------------------------------------------------------------------------------
+# plot range
+
+tmp <-
+  bind_rows(
+    rose_synth,
+    train_minority_nn,
+    train_minority_example
+  )
+
+xrng <- extendrange(tmp$`spherical equivalent refraction`)
+yrng <- extendrange(tmp$`axial length`)
+# make lower right range wider
+xrng[2] <- 0.5
+yrng[1] <- 22
+# make room for the widest (99%) ROSE contour, which is about 3 SDs out
+xrng[1] <- min(xrng[1], point_center[1] - 3.3 * H[1, 1])
+yrng[2] <- max(yrng[2], point_center[2] + 3.3 * H[2, 2])
+
+# ------------------------------------------------------------------------------
+
+rose_grid <- crossing(
+  `spherical equivalent refraction` = seq(xrng[1], xrng[2], length.out = 100),
+  `axial length` = seq(yrng[1], yrng[2], length.out = 100)
+)
+
+# Assumed independent in H so we can use the product of two univariates
+rose_grid$probability <-
+  dnorm(
+    rose_grid$`spherical equivalent refraction`,
+    mean = point_center[1],
+    sd = H[1, 1]
+  ) *
+  dnorm(rose_grid$`axial length`, mean = point_center[2], sd = H[2, 2])
+
+# For independent Gaussians, the contour enclosing probability q is where the
+# density is (1 - q) times its peak value.
+rose_peak <- dnorm(0, sd = H[1, 1]) * dnorm(0, sd = H[2, 2])
+rose_levels <- c(0.5, 0.75, 0.9, 0.99)
+
+p_rose <-
+  myopia_smol_formatted |>
+  ggplot(aes(`spherical equivalent refraction`, y = `axial length`)) +
+  geom_raster(data = rose_grid, aes(fill = probability), alpha = 0.2) +
+  geom_contour(
+    data = rose_grid,
+    aes(z = probability),
+    col = "#DE2D26",
+    alpha = 0.2,
+    breaks = rose_peak * (1 - rose_levels)
+  ) +
+  geom_point(aes(col = class), alpha = 1 / 2) +
+  lims(x = xrng, y = yrng) +
+  geom_point(
+    data = train_minority_example,
+    aes(x = `spherical equivalent refraction`, y = `axial length`, col = class),
+    cex = 5,
+    show.legend = FALSE
+  ) +
+  geom_point(
+    data = rose_synth,
+    pch = 1
+  ) +
+  theme(legend.position = "none") +
+  labs(title = "(b) ROSE") +
+  scale_color_manual(values = class_cols) +
+  scale_fill_continuous(palette = c("white", "#FEE0D2", "#FC9272", "#DE2D26"))
+
+# ------------------------------------------------------------------------------
+# SMOTE example
+
+myopia_smote_neighbor <-
+  train_minority |>
+  slice(selected_ind) |>
+  bind_cols(
+    train_minority |>
+      slice(graph$nn.idx[selected_ind, selected_neighbor]) |>
+      select(ser = `spherical equivalent refraction`, al = `axial length`)
+  )
+
+set.seed(332)
+# A single random number per synthetic point, as in themis::smote()
+smote_u <- runif(num_synth)
+smote_synth <-
+  tibble(
+    `spherical equivalent refraction` = train_minority_example[[1]] +
+      smote_u * (train_minority_nn_sel[[1]] - train_minority_example[[1]]),
+    `axial length` = train_minority_example[[2]] +
+      smote_u * (train_minority_nn_sel[[2]] - train_minority_example[[2]])
+  )
+
+p_smote <-
+  myopia_smol_formatted |>
+  ggplot(aes(`spherical equivalent refraction`, y = `axial length`)) +
+  geom_point(aes(col = class), alpha = 1 / 2, show.legend = FALSE) +
+  lims(x = xrng, y = yrng) +
+  geom_point(
+    data = myopia_smote_neighbor,
+    aes(x = `spherical equivalent refraction`, y = `axial length`, col = class),
+    cex = 5,
+    show.legend = FALSE
+  ) +
+  geom_point(
+    data = myopia_smote_neighbor,
+    aes(x = ser, y = al, col = class),
+    cex = 5,
+    pch = 15,
+    show.legend = FALSE
+  ) +
+  geom_point(
+    data = myopia_smote_neighbor,
+    aes(ser, y = al, col = class),
+    cex = 2,
+    show.legend = FALSE
+  ) +
+  geom_segment(
+    data = myopia_smote_neighbor,
+    aes(
+      x = `spherical equivalent refraction`,
+      xend = ser,
+      y = `axial length`,
+      yend = al
+    ),
+    lty = 2
+  ) +
+  geom_point(
+    data = smote_synth,
+    pch = 1
+  ) +
+  labs(title = "(a) SMOTE") +
+  scale_color_manual(values = class_cols)
+
+p_smote + p_rose
+```
+
+Note that SMOTE does not center the new samples around the original point; they can only be adjacent to it, since newly created data points must lie between the original point and their neighbor. This can clump or cluster points to some degree. This can be seen in @fig-myopia-subsampling where there are gaps in the minority class distribution where no minority class data reside.  This can be resolved by increasing the number of neighbors, but adding too many would lead to overlap in predictor distributions for each class. One could tune the number of neighbors, but it may not produce a clear winner for this parameter.  
+
+Using the default of five nearest neighbors, the SMOTE version of the data is shown on the right in @fig-myopia-subsampling (labeled "SMOTE (default)"). Due to the tight clustering, the TabICL class boundary substantially overfits the new training set: it wraps around individual clusters of synthetic points, creating several disconnected regions. If the real data contained only these two predictors, we would probably want to tune the number of SMOTE nearest neighbors, along with any other modeling or preprocessing parameters. 
+
+To show the effect of the number of neighbors, @fig-myopia-subsampling also includes a version where every other minority class point is a candidate neighbor (labeled "SMOTE (All NN)"). The synthetic points fill the region occupied by the minority class much more evenly, without the tight clusters produced by the default. The resulting class boundary is a single curve instead of a collection of disconnected regions. It is no longer close to a vertical line: for patients with typical axial lengths, it sits to the right of the boundary produced by downsampling, and it bends back to the left for the shortest and longest eyes. It correctly identifies `r imbalanced_hits["SMOTE (All NN)"]` of the events in the training set. 
+
+In @chawla2002smote, they also outline a modified version of SMOTE that can use both quantitative and qualitative predictors.  Other authors have extended the method to high-dimensional data [@blagus2013smote] and to other situations. @han2005borderline also describes a version that concentrates sampling in regions where the predictor distributions of different classes overlap (a.k.a., the borderline). This is similar in spirit to the NearMiss algorithms described below. 
+
+#### ROSE {#sec-rose}
+
+ROSE (short for Random OverSampling Examples) also generates new synthetic observations [@menardi2014training]. Instead of using nearest neighbors, ROSE is a smoothed bootstrap: it randomly selects a training set point from a class and generates a new sample in its neighborhood by adding random noise to the numeric predictor values. This is equivalent to sampling from a kernel density estimate of the predictor distribution for that class. As described in @sec-naive-bayes, kernel density estimates (KDEs) are flexible nonparametric tools for approximating distributions. Here, the KDE is multivariate; a Gaussian kernel is centered on each training set point in the class, and a new sample is a random draw from the kernel of the selected prototype. @RJ2014008 uses a diagonal covariance matrix for the kernel that is the optimal smoothing matrix under the assumption that the data are multivariate Gaussian. For class $k$, the standard deviation for predictor $j$ used to simulate a new sample is 
+
+$$
+\sigma_{jk}^* = h_{jk}\sigma_{jk}\left[\frac{4}{(p + 2)n_k}\right]^{1/(p + 4)}
+$$
+
+where $p$ is the number of numeric predictors, $n_k$ is the number of training set points in class $k$, $\sigma_{jk}$ is the standard deviation of predictor $j$ within that class, and $h_{jk}$ is the bandwidth multiplier. Since the kernel's covariance matrix is diagonal, the noise added to each predictor is independent of the others. This does not mean that the predictors are assumed to be independent. The kernels are centered on real data points, so the synthetic data retain the overall correlation structure of the class; only the local perturbations are uncorrelated. In a local area, this is fairly reasonable. As in the naive Bayes discussion, $h_{jk}$ is an optional multiplier for the bandwidth estimator that controls the spread of the local distribution. This can be tuned and can be set to different values for each class (and, in principle, each predictor). Note that ROSE generates a completely synthetic data set; it does not augment the existing data with novel samples. 
+
+The type of predictor matters. Qualitative predictors (i.e., factors) are not perturbed; a synthetic sample inherits the values of its prototype. However, any predictor stored as a number receives Gaussian noise, including binary indicators and counts. For the myopia data, this means that the synthetic values of the indicators for sex and parental myopia, as well as the integer-valued predictors such as age and the hours spent on different activities, are no longer restricted to their original values (e.g., counts can become negative). If this is a concern, such predictors can be converted to factors before using ROSE or rounded back to valid values afterward. The same issue applies to the version of SMOTE described above, which interpolates between the numeric values of two samples. 
+
+@fig-smote-rose shows an example with $h_1 = h_2 = 0.5$ using the same example point as the SMOTE visualization on the left. The shading and contours show two independent Gaussian distributions with $\sigma_j^*$, and the open circles are twenty examples sampled from these distributions. Compared to SMOTE, the new data are centered on the selected point and are not confined to the line segment between two existing points.
+
+For the two-predictor myopia data, @fig-myopia-subsampling shows the TabICL class boundary produced with a ROSE version of the training set, using the default $h_1 = h_2 = 1$. The new data shows less clustering than SMOTE with its default parameters. Unlike SMOTE, the increased sample size yields a simple fit that shifts the vertical class boundary to the right of the boundary produced by the original training set. 
+
+#### Neighbor-Based Sampling {#sec-knn-sampling}
+
+```{r}
+#| label: near-miss-data
+#| include: false
+
+num_sim_min <- 4
+num_sim_maj <- 6
+min_labs <- (num_sim_maj + 1):(num_sim_min + num_sim_maj)
+min_labs <- paste(min_labs)
+
+set.seed(57)
+min_sim <-
+  MASS::mvrnorm(
+    num_sim_min,
+    mu = c(0, 0),
+    Sigma = matrix(c(1, .6, .6, 1), nrow = 2)
+  ) |>
+  as_tibble() |>
+  mutate(class = "minority")
+
+maj_sim <-
+  MASS::mvrnorm(
+    num_sim_maj,
+    mu = c(-1, 1 / 2),
+    Sigma = matrix(c(1, .9, .9, 1), nrow = 2)
+  ) |>
+  as_tibble() |>
+  mutate(class = "majority")
+
+min_maj <-
+  rbind(min_sim, maj_sim) |>
+  mutate(
+    V1 = as.numeric(scale(V1)),
+    V2 = as.numeric(scale(V2))
+  ) |>
+  arrange(class, V1) |>
+  mutate(id = factor(row_number(), levels = 1:(num_sim_min + num_sim_maj)))
+```
+
+@mani2003knn describe tools for undersampling the majority class using nearest neighbors. Their idea is to identify points to remove based on how close (or far) they are to the minority-class data. They outlined three procedures called "NearMiss". We'll briefly describe each in turn and use a small "toy" dataset to illustrate the details. These data are shown in @fig-near-miss. There are `r num_sim_min + num_sim_maj` data points in the simulated training. The first `r num_sim_maj` samples are from the majority class, and the next `r num_sim_min` samples are from the minority data. Each of the three NearMiss methods uses a $`r num_sim_min` \times `r num_sim_maj`$ distance matrix that captures the distances between the majority and minority class data (there is no need to find the neighbors within these two groups). As with SMOTE, these methods are based on distances, so the predictors should be in the same units before using them. 
+
+```{r}
+#| label: fig-near-miss
+#| echo: false
+#| out-width: 50%
+#| fig-width: 5
+#| fig-height: 5
+#| warning: false
+#| fig-cap: "Data to demonstrate Near Miss and Tomek Link methods."
+
+min_maj |>
+  ggplot(aes(V1, V2, col = class)) +
+  geom_point(cex = 9, pch = 1) +
+  geom_text(aes(label = id), cex = 6, show.legend = FALSE) +
+  lims(
+    x = extendrange(min_maj$V1),
+    y = extendrange(min_maj$V2)
+  ) +
+  scale_color_manual(
+    values = c(minority = class_cols[["yes"]], majority = class_cols[["no"]])
+  ) +
+  labs(x = "Predictor A", y = "Predictor B") +
+  coord_fixed()
+```
+
+```{r}
+#| label: near-miss-calcs
+#| include: false
+
+min_sim <- min_maj |> filter(class == "minority")
+maj_sim <- min_maj |> filter(class == "majority")
+
+distances <-
+  proxyC::dist(
+    x = min_sim |> select(-class, -id) |> as.matrix(),
+    y = maj_sim |> select(-class, -id) |> as.matrix()
+  )
+# minority rows x majority rows
+dist_mat <- as.matrix(distances, 1)
+colnames(dist_mat) <- 1:nrow(maj_sim)
+rownames(dist_mat) <- (1:nrow(min_sim)) + nrow(maj_sim)
+
+dist_df <-
+  dist_mat |>
+  as_tibble(rownames = "Minority")
+
+dist_and_ind <- function(x, k = 5, ...) {
+  ordering <- order(x, ...)
+  inds <- seq_along(x)[order(x, ...)]
+  closest <- inds[1:k]
+  mn <- mean(x[closest])
+  list(index = closest, mean = mn, labels = min_labs[closest])
+}
+
+# ------------------------------------------------------------------------------
+
+nm1_info <- apply(distances, 2, dist_and_ind, k = 2)
+nm1_dists <- map_dbl(nm1_info, ~ .x$mean)
+names(nm1_dists) <- colnames(dist_mat)
+nm1_sel <- names(sort(nm1_dists))
+nm1_sel <- sort(nm1_sel[1:min(num_sim_min, length(nm1_sel))])
+nm1_sel <- cli::format_inline("{paste0('#', nm1_sel)}")
+
+nm1_df <-
+  bind_rows(
+    dist_df,
+    tibble::as_tibble_row(nm1_dists) |>
+      mutate(Minority = "2NN Mean")
+  )
+
+nm1_gt <-
+  nm1_df |>
+  gt() |>
+  fmt_number(
+    columns = -Minority,
+    decimals = 2,
+    drop_trailing_zeros = FALSE
+  )
+
+for (i in seq_along(nm1_info)) {
+  nm1_gt <-
+    nm1_gt |>
+    tab_style(
+      style = list(
+        cell_fill(color = "#B0E0E6")
+      ),
+      locations = cells_body(
+        columns = i + 1,
+        rows = nm1_info[[i]]$index
+      )
+    )
+}
+
+# ------------------------------------------------------------------------------
+
+nm2_info <- apply(distances, 2, dist_and_ind, k = 2, decreasing = TRUE)
+nm2_dists <- map_dbl(nm2_info, ~ .x$mean)
+names(nm2_dists) <- colnames(dist_mat)
+nm2_sel <- names(sort(nm2_dists))
+nm2_sel <- sort(nm2_sel[1:min(num_sim_min, length(nm2_sel))])
+nm2_sel <- cli::format_inline("{paste0('#', nm2_sel)}")
+
+nm2_df <-
+  bind_rows(
+    dist_df,
+    tibble::as_tibble_row(nm2_dists) |>
+      mutate(Minority = "2FN Mean")
+  )
+
+nm2_gt <-
+  nm2_df |>
+  gt() |>
+  fmt_number(
+    columns = -Minority,
+    decimals = 2,
+    drop_trailing_zeros = FALSE
+  )
+
+for (i in seq_along(nm2_info)) {
+  nm2_gt <-
+    nm2_gt |>
+    tab_style(
+      style = list(
+        cell_fill(color = "#B0E0E6")
+      ),
+      locations = cells_body(
+        columns = i + 1,
+        rows = nm2_info[[i]]$index
+      )
+    )
+}
+
+# ------------------------------------------------------------------------------
+
+reverse_info <- apply(distances, 1, dist_and_ind, k = 2)
+nm3_keep <- map(reverse_info, ~ .x$index) |> unlist() |> sort() |> unique()
+nm3_distances <- distances[, nm3_keep]
+
+nm3_info <- apply(nm3_distances, 2, dist_and_ind, k = 2)
+nm3_dists <- map_dbl(nm3_info, ~ .x$mean)
+names(nm3_dists) <- colnames(dist_mat)[nm3_keep]
+nm3_sel <- names(sort(nm3_dists, decreasing = TRUE))
+nm3_sel <- sort(nm3_sel[1:min(num_sim_min, length(nm3_sel))])
+nm3_sel <- cli::format_inline("{paste0('#', nm3_sel)}")
+
+nm3_df <-
+  bind_rows(
+    dist_df |> select(Minority, all_of(paste(nm3_keep))),
+    tibble::as_tibble_row(nm3_dists) |>
+      mutate(Minority = "2NN Mean")
+  )
+
+nm3_gt <-
+  nm3_df |>
+  gt() |>
+  fmt_number(
+    columns = -Minority,
+    decimals = 2,
+    drop_trailing_zeros = FALSE
+  )
+
+for (i in seq_along(nm3_info)) {
+  nm3_gt <-
+    nm3_gt |>
+    tab_style(
+      style = list(
+        cell_fill(color = "#B0E0E6")
+      ),
+      locations = cells_body(
+        columns = i + 1,
+        rows = nm3_info[[i]]$index
+      )
+    )
+}
+```
+
+The technique called "NearMiss-1" retains the majority-class samples with the smallest average distances to their _K_ nearest neighbors in the minority class. For example, using _K_ = 2, this table shows the distances between the minority and majority class samples:
+
+::: {.columns}
+::::: {.column width="8%"}
+:::::
+
+::::: {.column width="84%"}
+```{r}
+#| label: near-miss-1
+#| echo: false
+
+nm1_gt |>
+  cols_width(
+    Minority ~ px(90),
+    everything() ~ px(80)
+  ) |>
+  tab_spanner(label = "Majority Point Labels", columns = c(-Minority)) |>
+  tab_style(
+    style = cell_borders(
+      sides = "bottom",
+      col = "#D3D3D3",
+      weight = px(2)
+    ),
+    locations = cells_body(rows = nrow(nm1_df) - 1)
+  ) |>
+  tab_options(table.width = pct(80))
+```
+:::::
+
+::::: {.column width="8%"}
+:::::
+:::
+
+For the first majority-class observation, its closest minority-class samples are #7 and #8 (each column's two nearest neighbors are highlighted with a background accent color). The average distance between its two neighbors, shown in the bottom row of the table, is `r round(nm1_dists[1], 2)`. To balance the data, NearMiss-1 would retain four samples: `r nm1_sel`.
+
+The algorithm for the second NearMiss variant focuses on using the _K_ farthest neighbors, i.e., the minority-class samples with the largest distances to each majority-class point. @mani2003knn describe it as:
+
+> The second method (NearMiss-2) selects [majority] examples that are close to _all_ [minority] examples. In this method, examples are selected based on their average distances to the three farthest [minority] examples.  
+
+The second sentence does not say whether the largest or the smallest average distance is used to determine which majority class data to keep. However, since the goal is to find majority-class samples that are close to _all_ of the minority class, the samples with the smallest average distances are retained. 
+
+This table highlights the two furthest neighbors (i.e., "2FN") and their average distances: 
+
+::: {.columns}
+::::: {.column width="8%"}
+:::::
+
+::::: {.column width="84%"}
+```{r}
+#| label: near-miss-2
+#| echo: false
+
+nm2_gt |>
+  cols_width(
+    Minority ~ px(90),
+    everything() ~ px(80)
+  ) |>
+  tab_spanner(label = "Majority Point Labels", columns = c(-Minority)) |>
+  tab_style(
+    style = cell_borders(
+      sides = "bottom",
+      col = "#D3D3D3",
+      weight = px(2)
+    ),
+    locations = cells_body(rows = nrow(nm1_df) - 1)
+  ) |>
+  tab_options(table.width = pct(80))
+```
+:::::
+
+::::: {.column width="8%"}
+:::::
+:::
+
+Note that the neighbors are the opposite of those in the previous table. In this instance, we would retain samples `r nm2_sel`. 
+
+For NearMiss-3, @mani2003knn retain a given number of the closest majority-class samples for each minority-class sample, so that every minority-class point is surrounded by some majority-class data. We describe the two-step version of this idea that is used by common implementations. First, we find the nearest _K_<sub>1</sub> neighbors for each minority sample. Any majority-class samples not on the neighbor list are excluded. Next, we determine the _K_<sub>2</sub> nearest minority-class neighbors of the remaining majority-class samples. Of these, the majority-class observations with the _largest_ average distance are retained. 
+
+In our example, we'll use two neighbors for both calculations. In the first stage, the majority sample #3 is not a neighbor of any minority-class point, so it is discarded. 
+
+This table shows the reduced distance matrix and the average distances: 
+
+::: {.columns}
+::::: {.column width="8%"}
+:::::
+
+::::: {.column width="84%"}
+```{r}
+#| label: near-miss-3
+#| echo: false
+
+nm3_gt |>
+  cols_width(
+    Minority ~ px(90),
+    everything() ~ px(80)
+  ) |>
+  tab_spanner(label = "Majority Point Labels", columns = c(-Minority)) |>
+  tab_style(
+    style = cell_borders(
+      sides = "bottom",
+      col = "#D3D3D3",
+      weight = px(2)
+    ),
+    locations = cells_body(rows = nrow(nm1_df) - 1)
+  ) |>
+  tab_options(table.width = pct(80))
+```
+:::::
+
+::::: {.column width="8%"}
+:::::
+:::
+
+Based on these distances, NearMiss-3 selects `r nm3_sel` to include in the majority class. 
+
+NearMiss-1 was applied to the myopia data below. 
+
+```{r}
+#| label: tomek-calcs
+#| include: false
+
+# Tomek links are mutual nearest neighbors, among all of the points, that are in
+# different classes. The rows of min_maj are in the same order as the ids.
+all_dist <- min_maj |> select(V1, V2) |> dist() |> as.matrix()
+diag(all_dist) <- Inf
+tomek_nn <- apply(all_dist, 1, which.min)
+tomek_mutual <- tomek_nn[tomek_nn] == seq_along(tomek_nn)
+tomek_opposite <- min_maj$class != min_maj$class[tomek_nn]
+tomek_link <- tomek_mutual & tomek_opposite
+
+tomek_sel <- as.character(min_maj$id[!tomek_link])
+tomek_sel <- cli::format_inline("{paste0('#', tomek_sel)}")
+
+tomek_myopia <- imbalanced_sampled |> filter(Data == "Tomek") |> count(class)
+```
+
+Tomek Links [@ivan1976two] is a filtering method that takes the opposite approach to the first two NearMiss methods. In this case, we will _remove_ data points that are close to some theoretical class boundary. The goal is to create a sort of gap between the predictor distributions for each class. For each sample, we determine its (single) nearest neighbor among all of the other training set points, regardless of class. Two samples form a Tomek Link when they are each other's nearest neighbors and belong to opposing classes. We would remove both data points that form such a link. @kubat1997addressing describe algorithms with similar goals. 
+
+An easy example from @fig-near-miss is the closeness of samples #4 and #9. They are extremely close to one another, yet in different classes; this constitutes a Tomek Link. A counter-example is sample #3; its nearest neighbor is #1, which is in the same class, so it cannot be part of a link. Sample #8 is another: its nearest neighbor (#2) is in the opposite class, but the converse is not true since #2 is closer to #7. For this data set, only samples `r tomek_sel` are _not_ Tomek Links, and these are retained. 
+
+When applied to the myopia data, we used an implementation that removes only the majority-class member from each link. All `r tomek_myopia$n[tomek_myopia$class == "yes"]` myopic samples are retained, and the number of non-myopic rows in the training set drops from `r sum(myopia_train$class == "no")` to `r tomek_myopia$n[tomek_myopia$class == "no"]`. Even this small reduction affects the class boundary: for the TabICL models in @fig-myopia-subsampling, `r imbalanced_hits["Tomek"]` events are correctly identified with the reduced data, compared to `r imbalanced_hits["Original"]` with the full training set. 
+
+Another potential downside to removing Tomek Links is increased instability. Using a single nearest-neighbor approach yields high variance, since small changes in the data can lead to substantially different solutions. That added variance in the training set may carry over to the classifier. 
+
+Removing Tomek Links can be applied to datasets with balanced or unbalanced class frequencies; the goal is to reduce overlap in predictor distributions so the model can find a clearer trend in the data. It can also be used alongside other sampling or synthesis methods, preferably afterward. 
+
+As with SMOTE, the nearest neighbor calculation is appropriate when the predictors have been standardized or converted to the same units.  
+
+#### Comparisons Using the Myopia Data {#sec-myopia-sampling}
+
+To further investigate these methods, the RuleFit and TabICL models from @sec-imbalance-acceptance were applied to the full myopia training set (i.e., all predictors). SMOTE and NearMiss rely on distances between data points, so the predictors were normalized before these two methods were applied. Otherwise, the sampling/synthesis techniques were the only preprocessors used. For both models, the number of neighbors for SMOTE and NearMiss was tuned over a range of [2, 40]. TabICL has no tuning parameters of its own, so it has a single data point for downsampling and ROSE and one for each number of neighbors that was evaluated with SMOTE and NearMiss. RuleFit has a data point for each tuning candidate. 
+
+The top panel of @fig-myopia-sampling shows the model configuration statistics for different sampling and synthesis methods. All of the candidates are shown for both models. The visualization emulates an ROC curve by plotting the sensitivity versus the false positive rate (i.e., one minus specificity) to demonstrate the trade-offs between the two types of errors. The downsampling panel shows a tight cluster of model results for both model types, located where sensitivity and specificity are approximately equal. Unsurprisingly, this reflects the equal frequencies of the two classes in the training data (post-sampling). However, this will not always be the case for other data sets. Near-miss sampling produced similar sensitivities, but its specificities were much lower and varied more across candidates. For TabICL, the specificity decreased steadily as the number of neighbors increased, with little change in sensitivity. 
+
+```{r}
+#| label: sampling-metrics
+#| include: false
+
+# Tuned by R/model-rbe-sampling.R in aml4td/myopia
+results_load("myopia_rbe_sampling_res_set")
+# Resampled by R/model-tabicl-sampling.R in aml4td/myopia
+results_load("myopia_tabicl_sampling_res_set")
+
+myopia_sampling_mtr <-
+  bind_rows(
+    collect_metrics(myopia_rbe_sampling_res_set) |> mutate(model = "RuleFit"),
+    collect_metrics(myopia_tabicl_sampling_res_set) |> mutate(model = "TabICL")
+  ) |>
+  select(-.estimator, -n, -std_err, -preproc) |>
+  mutate(
+    model = factor(model, levels = c("RuleFit", "TabICL")),
+    sampling = map_chr(wflow_id, ~ strsplit(.x, "_")[[1]][1])
+  ) |>
+  pivot_wider(
+    id_cols = c(wflow_id, .config, model, sampling),
+    names_from = .metric,
+    values_from = mean
+  )
+
+icl_smote_sens <-
+  myopia_sampling_mtr |>
+  filter(model == "TabICL" & sampling == "SMOTE") |>
+  pluck("sensitivity")
+icl_plain_sens <-
+  myopia_tabicl_mtr |>
+  filter(.metric == "sensitivity") |>
+  pluck("mean")
+```
+
+```{r}
+#| label: fig-myopia-sampling
+#| echo: false
+#| fig-width: 7
+#| fig-height: 5.5
+#| out-width: 80%
+#| fig-cap: "Cross-validated statistics for the subsampling and synthesis methods. Open circles are the RuleFit candidates, and solid points are the TabICL results. The top panel shows an ROC-like plot of sensitivity vs. 1 - specificity. The bottom panel relates sensitivity to the Brier score."
+
+# Rows are in model order, so the TabICL points are drawn last
+sampling_geoms <- list(
+  geom_point(aes(col = model, pch = model, size = model, alpha = model)),
+  facet_wrap(~sampling, ncol = 4),
+  scale_color_manual(values = c("#EF7C12FF", "#172869FF")),
+  scale_shape_manual(values = c(1, 4)),
+  scale_size_manual(values = c(1.0, 1.5)),
+  scale_alpha_manual(values = c(1 / 3, 2 / 3)),
+  labs(color = "Model", pch = "Model", size = "Model", alpha = "Model")
+)
+
+sampling_sens_spec <-
+  myopia_sampling_mtr |>
+  ggplot(aes(1 - specificity, sensitivity)) +
+  geom_abline(lty = 3) +
+  sampling_geoms +
+  coord_fixed(xlim = 0:1, ylim = 0:1) +
+  scale_x_continuous(breaks = (0:2) / 2) +
+  theme(legend.position = "top")
+
+sampling_sens_brier <-
+  myopia_sampling_mtr |>
+  ggplot(aes(sensitivity, brier_class)) +
+  sampling_geoms +
+  labs(y = "Brier score") +
+  theme(legend.position = "none")
+
+sampling_sens_spec / sampling_sens_brier
+```
+
+The two synthetic methods showed different patterns. For RuleFit, SMOTE and ROSE showed greater versatility in the tuning-parameter results. With ROSE, sensitivity varied across candidates, while specificity was fairly stable. SMOTE introduced a greater trade-off between sensitivity and specificity, although many of its candidates had low sensitivity. The number of SMOTE neighbors had little relationship with either statistic, but the areas under the ROC curve tended to be larger when more than a handful of neighbors were used. TabICL performed very poorly with SMOTE: its best sensitivity was `r round(max(icl_smote_sens) * 100, 1)`%, lower than the `r round(icl_plain_sens * 100, 1)`% obtained with the original training set. Tuning the number of neighbors did not resolve this. Sensitivity increased only slightly with more neighbors, unlike the two-predictor example in @fig-myopia-subsampling, where using all of the neighbors produced a much simpler class boundary. This suggests that, when all of the predictors are used, the synthetic data remain concentrated around the original events and TabICL overfits to them. 
+
+The bottom panel of @fig-myopia-sampling shows that when sensitivity improves with these tools, Brier scores can increase accordingly. The results show that high sensitivity often raises the Brier score to levels indicating a significant lack of calibration in predicted probability estimates (since, as we'll see below, the ROC AUC values are similar). This is deliberate; rebalancing aims to achieve parity across class frequencies. This enables the model to increase the likelihood of identifying events in the data. The consequence is that our class probability distributions are biased toward overestimating the probability of an event. However, when assessing the model, we use unbalanced data, and the increased probability of an event does not align with the true event rate (as seen outside the balanced training set^[This is directly related to the discussion in @sec-imbalance-math regarding how the event rate affects the overall probabilities.]). 
+
+It is worth noting that we could also optimize the threshold to further fine-tune sensitivity and specificity. Unlike the analysis in the previous section, the custom thresholds are much less likely to be excessively small (or large). However, if this is required, we are probably better off using unsampled training sets or cost-sensitive learning (as shown in the next section).
+
+```{r}
+#| label: sampling-comparisons
+#| include: false
+
+# Created by R/compare-sampling.R in aml4td/myopia
+results_load("myopia_sampling_compare")
+
+rbe_samp_roc_rng <- range(best_sampling$roc_auc[
+  best_sampling$model == "RuleFit"
+])
+icl_samp_roc_rng <- range(best_sampling$roc_auc[
+  best_sampling$model == "TabICL"
+])
+```
+
+These tools affect hard-class prediction metrics, such as sensitivity and specificity. @fig-myopia-sampling indicates poor calibration, meaning probability estimates do not reflect the rate at which events occur. However, the probabilities may still help discriminate between classes at some threshold. For the four sampling methods used on these data, their ROC AUC values for the best RuleFit models ranged from `r round(rbe_samp_roc_rng[1], 3)` to `r round(rbe_samp_roc_rng[2], 3)`. The range for TabICL was `r round(icl_samp_roc_rng[1], 3)` to `r round(icl_samp_roc_rng[2], 3)`. Are these better or worse than the models developed in @sec-imbalance-acceptance? Using the bootstrap techniques in @sec-compare-holdout, we linked the predictions by row for all of these models, created 2,000 bootstrap samples, and then computed the difference in the area under the ROC curves. To make the comparison fair, each RuleFit model is represented by the candidate with the largest resampled ROC AUC. For the original training set, this is a different candidate than the one chosen using the Brier score in @sec-imbalance-acceptance. @fig-myopia-sampling-comparison shows the results. For these data, there appears to be no improvement in ROC AUCs with subsampling and synthesis tools. For RuleFit, SMOTE and ROSE had AUC values similar to those of simply using the training set as is (their intervals include zero), while downsampling and Near Miss were worse. TabICL was more sensitive to changes in the training set: only downsampling had an interval that included zero, while SMOTE, ROSE, and Near Miss had worse AUC values. 
+
+```{r}
+#| label: fig-myopia-sampling-comparison
+#| echo: false
+#| fig-width: 6
+#| fig-height: 4
+#| out-width: 70%
+#| fig-cap: "Bootstrap 90% confidence intervals to assess whether subsampling and synthesis methods improve the area under the ROC curve. Negative values indicate that the AUC values were higher for models developed in @sec-imbalance-acceptance."
+
+sampling_roc_reps |>
+  ggplot(aes(y = term, col = model)) +
+  geom_vline(xintercept = 0, lty = 3, col = "black") +
+  geom_point(aes(x = .estimate), position = position_dodge(width = 0.5)) +
+  geom_errorbar(
+    aes(xmin = .lower, xmax = .upper),
+    width = 1 / 2,
+    position = position_dodge(width = 0.5),
+    alpha = 3 / 4
+  ) +
+  scale_color_manual(values = c("#EF7C12FF", "#172869FF")) +
+  labs(
+    x = "Difference in ROC AUC\n(negative values imply reduced effectiveness)",
+    y = NULL,
+    color = "Model"
+  ) +
+  theme(legend.position = "top")
+```
+
+These results highlight the idea that rebalancing tools can help a model do better at finding events and that the user should only focus on hard-class predictions (and perhaps avoid exposing the users to the probability estimates). 
+
+### Cost-Sensitive Learning {#sec-cost-sensitive-learning}
+
+Cost-sensitive learning is a technique that ensures the model places greater emphasis on certain classes or imposes a higher penalty for specific types of misclassification errors. @breiman1984classification (Section 4.4) is one of the earliest references to consider this point of view. We've previously talked about the differing consequences of making an incorrect prediction. For example, @sec-mushrooms showed a model that predicts whether mushrooms are poisonous. We can think about this in terms of the general cost of a prediction (similar to the discussion of SVM classification models). 
+
+If we have $C$ classes, we could create a cost matrix that defines the specific costs $\mathbb{c}_{j|k}$ of incorrectly predicting a data point to be class $j$ when it is truly class $k$. In many instances, the diagonal terms of this matrix are zero since there is no real "cost" to making the correct prediction. In some cases, different types of benefits are associated with different types of correct predictions. See @elkan2001foundations for an example. However, for this discussion, we will assume the diagonal is zero. 
+
+With this cost structure, we can use the predicted class probabilities to estimate the expected cost for a dataset by averaging individual costs. Using the class indicators $y_{ik}$ and the probability estimates $\hat{p}_{ij}$, the cost for sample $i$ is
+
+$$
+cost_i = \sum_{k=1}^C y_{ik}\sum_{j=1}^C \hat{p}_{ij}\,\mathbb{c}_{j|k}
+$$ {#eq-expected-cost}
+
+In other words, the costs in the column for the true class are weighted by the estimated probabilities of each class. Let's say that $C=3$ and the cost matrix is 
+
+$$
+\mathbb{C} =
+\overbrace{
+\begin{bmatrix}
+0.00 & 1.00 & 3.00 \\
+0.50 & 0.00 & 2.00 \\
+0.25 & 0.75 & 0.00
+\end{bmatrix}
+}^{\text{True Classes}}
+$$
+
+where the true values are in the columns, and the predicted class levels are in the rows. For example, the cost of predicting a data point that is Class 3 as Class 1 is $\mathbb{c}_{1|3} = 3.00$. Here are some examples of probabilities and their individual costs:
+
+```{r}
+#| label: cost-examples
+#| echo: false
+
+ex_costs <-
+  tribble(
+    ~truth , ~estimate , ~cost ,
+    "A"    , "B"       , 0.50  ,
+    "A"    , "C"       , 0.25  ,
+    "B"    , "A"       , 1.00  ,
+    "B"    , "C"       , 0.75  ,
+    "C"    , "A"       , 3.00  ,
+    "C"    , "B"       , 2.00
+  )
+
+ex_cost_dat <-
+  tribble(
+    ~.prob_A , ~.prob_B , ~.prob_C , ~truth ,
+    1 / 3    , 1 / 3    , 1 / 3    , 1L     ,
+    1 / 3    , 1 / 3    , 1 / 3    , 2L     ,
+    1 / 3    , 1 / 3    , 1 / 3    , 3L     ,
+    0.1      , 0.5      , 0.4      , 1L     ,
+    0.4      , 0.5      , 0.1      , 3L     ,
+  ) |>
+  mutate(truth = factor(LETTERS[truth]))
+
+cost_res <- NULL
+for (i in 1:nrow(ex_cost_dat)) {
+  tmp <-
+    ex_cost_dat |>
+    slice(i) |>
+    classification_cost(truth, .prob_A:.prob_C, costs = ex_costs)
+  cost_res <- bind_rows(cost_res, tmp)
+}
+
+cost_tbl <-
+  bind_cols(ex_cost_dat, cost_res) |>
+  select(Truth = truth, A = .prob_A, B = .prob_B, C = .prob_C, Cost = .estimate)
+
+cost_tbl |>
+  gt() |>
+  fmt_number(c(-Truth)) |>
+  tab_spanner(columns = A:C, label = "Probability Estimates")
+```
+
+First, consider the top three rows, which contain equivocal class probability estimates for each class. The resulting classification costs vary considerably because the class costs are asymmetric. The third row has the worst results because the cost structure specifies that the third class is the most important to classify correctly (in elements $\mathbb{c}_{1|3}$ and $\mathbb{c}_{2|3}$). The fourth row shows an example mispredicted as class B when it is actually class A. The cost is not high since the elements in the first column of $\mathbb{C}$ are not large relative to the others. The worst cost corresponds to the bottom row, where mispredicting class C as either class A or class B incurs the highest costs. This is compounded by the very small probability estimated for class C; 90% of the probability is assigned to the two incorrect (and expensive) classes. 
+
+There are two things to note about @eq-expected-cost. First, it weights each possible error by its estimated probability. It is not the cost of the hard class predictions, which is what was computed for @fig-class-cost. Second, it is not a proper scoring rule. Since it is linear in the probability estimates, it rewards moving all of the probability to a single class and can favor models with overconfident (i.e., poorly calibrated) estimates. 
+
+With those caveats, if our ML model can use custom objective functions, minimizing the expected cost is a fairly rational way to ensure it is fit for purpose. If not, we can use a cost metric to help optimize our model's tuning parameters (as we did for the threshold in @fig-class-cost). 
+
+The cost matrix also defines how the probability estimates should be converted to hard class predictions: predict the class $j$ with the smallest value of $\sum_{k}\hat{p}_{ik}\,\mathbb{c}_{j|k}$. When all of the costs are equal, this is the most likely class. For two classes, it reduces to the threshold in @eq-cost-threshold. 
+
+Another way some researchers have parameterized cost is by collapsing the matrix, yielding a general cost for misclassifying a sample, regardless of what it was misclassified as. In this case, we sum each column of the cost matrix (i.e., over the possible predicted classes), yielding a single cost per true class: $w_k = \sum_j \mathbb{c}_{j|k}$. @ting1998inducing first describes these as _class weights_. In the example matrix shown above, the class weights are $w_1 = 0.75$, $w_2 = 1.75$, and $w_3 = 5.00$. Some information is lost when there are more than two classes; the matrix above treats predicting class C as class A as worse than predicting it as class B, but the class weights do not make this distinction. For a two-class outcome (e.g., myopia or not), the class weights are the two off-diagonal entries in the cost matrix, and nothing is lost. 
+
+If we consider class-specific costs as weights, we can generalize many performance metrics to be cost-sensitive. For example, we can make the Brier score cost-sensitive using a modified version of @eq-brier
+
+$$
+Brier = \frac{1}{WC}\sum_{i=1}^n w_i\sum_{k=1}^C (y_{ik} - \hat{p}_{ik})^2
+$$ {#eq-brier-cost}
+
+where $w_i$ is the cost or weight for sample $i$ (which can be constant for the point in class $k$) and $W$ is the sum of the $n$ weights. Suppose we have two classes and use $w_i = 5$ for class 1 and $w_i = 1$ for the second class, the first class will have five times more influence on the objective function. In this way, we can train the model to perform better at predicting specific classes than others. This is the basis for _cost-sensitive learning_^[Note that our previous use of costs in @fig-class-cost was _after_ the model was trained. In this section, we will use weights/costs so that the model adapts to the cost structure during training.]. 
+
+In practice, our implementations of ML model metrics may or may not enable cost-sensitive learning. If not, they may be able to handle _case weights_. These are numeric values associated with each **row** of the data set that specify how it should affect the computations. There are many types of case weights for different purposes. Here are a few examples: 
+
+- Frequency weights are integers that specify how often the specific predictor pattern occurs in the data. If there were two categorical predictors with a total of 25 combinations, a very large data set can be compressed by using case weights that reflect how often each of the 25 patterns occurs. Frequency weights would be assigned to both the training and testing sets. 
+
+- Importance weights are numbers (decimal and non-negative) that reflect how important the row is to the model fit. This is the type of weight that we’ve discussed above. Importance weights should only be assigned to the training set; the test set should not use them, as it should accurately reflect the state of the data in the real world. The importance weights would inappropriately bias the test data.  
+
+If the model implementation supports case weights, we can use importance weights to make it more sensitive to different classes. 
+
+::: {.note-box}
+While not related to class imbalances, importance weights are also useful for time-series data, where we want more recent data to have higher priority in the model fit. They can also help handle problematic or anomalous data in a model. For example, data collected during the global COVID-19 pandemic may negatively affect fits, but it may still need to be included. Assigning small case weights to these rows may solve those issues. 
+:::
+
+Note that the scale of class weights may differ across metrics and/or models. In principle, only the ratio of the weights matters. In practice, their absolute values can interact with other parts of the model, such as a penalty, the minimum amount of data required in a tree node, or the learning rate. For one model, minority-class weights ranging from 1 to 50 might perform the same as those for another model/metric, which range from 1 to 5. Tuning the weights can involve some trial and error. 
+
+If your problem has a well-known cost structure, likely expressed in monetary units, there is probably little ambiguity. Otherwise, we might use class weights to reduce the likelihood of tragic errors or help the model overcome severe class imbalance. In other words, the "importance" in importance weights could mean many different things. 
+
+For example, @fig-myopia-cost-fda shows the same data as @fig-myopia-boundary. TabICL cannot use case weights, so we'll switch to a flexible discriminant analysis (FDA) model with MARS basis functions and two-way interactions. We fit the model twice: once with equal weights and once with case weights that gave the myopic data (in red) a 15-fold larger impact on the objective function than the non-myopic children. With weights, the class boundary shifts to encompass a larger portion of the minority class than in the unweighted fit. 
+
+We can anticipate how class weights affect the probability estimates. Suppose the events have a weight of $w$ and the non-events have a weight of one. For a model that is flexible enough to represent the true probabilities ($\pi_i$), a weighted objective function, such as @eq-brier-cost, is minimized by
+
+$$
+\pi_i^{w} = \frac{w\,\pi_i}{w\,\pi_i + (1 - \pi_i)}
+$$ {#eq-weight-shift}
+
+instead of $\pi_i$. In other words, the odds of the event are multiplied by $w$. A weighted model's prediction is at least 50% when $\pi_i \ge 1/(1 + w)$, which is @eq-cost-threshold with a false-negative cost of $w$. For example, the 15-fold weight used in @fig-myopia-cost-fda corresponds to a threshold of `r round(1 / 16 * 100, 1)`% for an unweighted model. This relationship is only approximate in practice; regularization and limits on model complexity mean that the weights also change where the model focuses its effort, which can help or hurt. 
+
+::: {#fig-myopia-cost-fda}
+```{r}
+#| label: myopia-cost-grid
+#| echo: false
+#| fig-width: 4.8
+#| fig-height: 5.2
+#| warning: false
+#| out-width: 50%
+
+myopia_smol_formatted |>
+  ggplot(aes(`spherical equivalent refraction`, `axial length`)) +
+  geom_point(
+    aes(color = class),
+    alpha = 0.5,
+    shape = 16,
+    size = 2,
+    show.legend = FALSE
+  ) +
+  geom_tile(data = fda_cost_pred, aes(fill = .pred_yes), alpha = .1) +
+  geom_contour(
+    data = fda_plain_pred,
+    aes(z = .pred_yes),
+    breaks = 1 / 2,
+    col = "black",
+    lty = 2
+  ) +
+  geom_contour(
+    data = fda_cost_pred,
+    aes(z = .pred_yes),
+    breaks = 1 / 2,
+    col = "black"
+  ) +
+  scale_fill_gradient2(
+    low = class_cols[["no"]],
+    mid = "white",
+    high = class_cols[["yes"]],
+    midpoint = 0.5
+  ) +
+  scale_color_manual(values = class_cols) +
+  labs(fill = "Probability") +
+  theme(legend.position = "top")
+```
+
+Flexible discriminant fits to the myopia training set. The shading and solid contour come from the cost-sensitive fit, where myopic subjects had a 15-fold higher cost in the objective function. The dashed contour is from the unweighted fit. Using the default 50% threshold, `r fda_cost_capture` of the `r sum(myopia_smol_formatted$class == "yes")` events (in red) are identified with the weights and `r fda_plain_capture` without them.
+:::
+
+Case weights based on the class can also approximate some of the subsampling methods shown in the previous section. For example, instead of dropping training-set rows, we can adjust the importance weights so the sum of weights in the majority class equals the sum of weights in the minority class. This may yield a better model because the majority class is not lost.  Similarly, an approximation to upsampling would increase only the minority-class weights so the class-weight totals are in equilibrium. Since it is the ratio of the weights that matters, these two weighting schemes are essentially equivalent to one another. This would also result in faster training times (and lower memory usage) than basic oversampling.
+
+It is worth noting that some stochastic ensemble implementations (e.g., boosting and random forests) often confuse the terms "case weights" and "sampling weights." In these instances, the weights are used to preferentially sample the training set while fitting the models (usually trees) without directly impacting the objective function. This process is more akin to downsampling and upsampling than to cost-sensitive learning. 
+
+Also, as of this date, tabular foundational models do not accept case weights as inputs. 
+
+To demonstrate this with the full myopia training set, we used the RuleFit model again. Both parts of the model used the case weights: when the boosted tree created the rules and when the coefficients were estimated. 
+
+```{r}
+#| label: myopia-rbe-cls-wts
+#| include: false
+
+# Tuned by R/model-rbe-cost.R in aml4td/myopia. There is one set of tuning
+# results for each class weight.
+results_load("myopia_rbe_cost_res")
+
+myopia_rbe_cost_mtr <-
+  myopia_rbe_cost_res |>
+  mutate(metrics = map(result, ~ collect_metrics(.x, type = "wide"))) |>
+  select(class_weight, metrics) |>
+  unnest(metrics)
+```
+
+The same RuleFit grid was used as in the previous section (i.e., `r nrow(myopia_rbe_cost_res$result[[1]] |> collect_metrics(type = "wide"))` candidates). Some investigation was required to find a range of weights that produced appropriate changes in the performance metrics. The weights for the myopic children were explored in log<sub>2</sub> units, from `r min(myopia_rbe_cost_mtr$class_weight)` to `r max(myopia_rbe_cost_mtr$class_weight)`, while the majority class weights were kept at 1.0. This sequence of `r n_distinct(myopia_rbe_cost_mtr$class_weight)` weights was crossed with the original grid.
+
+@fig-myopia-cost-sensitive shows the results. In the left panel, another ROC-like visualization illustrates the effect of assigning higher weights to myopic samples. We can see that sensitivity tends to increase as the weights increase^[As with the previous section, these statistics use the default 50% threshold and predictions from the RuleFit model.]. For the most part, the increase in sensitivity comes at the cost of reduced specificity. Different class weights let us select the optimal trade-off between the two. 
+
+As with subsampling and synthesis methods, the class probabilities generated by this model become increasingly inconsistent with reality as the cost of the minority class increases. The right panel shows that the candidates with the highest sensitivity have degraded Brier scores. Once again, we caution against using these probability estimates with users, as they may no longer emulate the true likelihood of the event.
+
+```{r}
+#| label: fig-myopia-cost-sensitive
+#| echo: false
+#| fig-width: 8
+#| fig-height: 4.6
+#| out-width: 90%
+#| fig-cap: "Cross-validated statistics for the cost-sensitive RuleFit model, where each point is a combination of a tuning parameter candidate and a class weight. The left panel shows an ROC-like plot of sensitivity vs. 1 - specificity. The right panel relates sensitivity to the Brier score."
+
+cost_points <- list(
+  geom_point(cex = 1.25, alpha = 1 / 2),
+  scale_color_viridis_c(
+    option = "A",
+    direction = -1,
+    end = 0.9,
+    transform = "log2",
+    breaks = 2^(0:4)
+  ),
+  labs(color = "Class Weight")
+)
+
+cost_roc <-
+  myopia_rbe_cost_mtr |>
+  ggplot(aes(1 - specificity, sensitivity, col = class_weight)) +
+  cost_points +
+  coord_fixed(xlim = 0:1, ylim = 0:1)
+
+cost_sens_brier <-
+  myopia_rbe_cost_mtr |>
+  ggplot(aes(sensitivity, brier_class, col = class_weight)) +
+  cost_points +
+  lims(x = 0:1) +
+  labs(y = "Brier score") +
+  theme(aspect.ratio = 1)
+
+(cost_roc + cost_sens_brier) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "top", legend.key.width = unit(1.5, "lines"))
+```
+
+When comparing subsampling/synthetic methods to cost-sensitive learning, the latter appears more versatile. It gives the user more direct control over the trade-off between false-negative and false-positive rates. The downside of cost-sensitive learning is that it may depend on the model's implementation, whereas subsampling/synthetic tools can be used anywhere, as they are specialized preprocessors. 
+
+## Revenge of the Prevalence {#sec-prevalence-again}
+
+Before we end the discussion of class imbalances, it is worth revisiting the discussion from @sec-cls-two-classes on how the event rate (i.e., prevalence) affects important statistics.  We'll continue to use the myopia data for discussion.  
+
+If we assume the rate of myopia in the population of interest is consistent with our data set (`r round(roc_tradeoff$prevalence * 100, 1)`%), we can better understand how well the model performs.  Using the RuleFit model results shown in  @fig-myopia-two-roc, where the sensitivity was `r round(roc_tradeoff$sensitivity * 100, 1)`% and the specificity was `r round(roc_tradeoff$specificity * 100, 1)`%, the unconditional performance statistics are: 
+
+- positive predictive value (PPV): `r round(roc_tradeoff$ppv * 100, 1)`%
+- negative predictive value (NPV): `r round(roc_tradeoff$npv * 100, 1)`%
+
+Even though our sensitivity and specificity were fairly balanced, the statistics that convey true predictive ability are not.  
+
+This could exacerbate the potential confusion that can arise when explaining a prediction's results. Let's continue the hypothetical conversation from @sec-imbalance-threshold-opt where we said:
+
+> "We estimate that your child has a 20% chance of being severely nearsighted and, based on this, we would give them a diagnosis of myopia."
+
+The explanation of the PPV might be: 
+
+> "We understand that this rule of thumb might seem overly stringent. 
+> That said, from our data, we know that when we predict that a child is myopic, the probability that they are actually myopic is roughly `r round(roc_tradeoff$ppv * 100, 0)`%.
+> This is because _most children are not myopic_." 
+
+Conversely, if the child had a very small predicted probability and a myopia diagnosis was not used, the explanation would be: 
+
+> "Even though the chances that your child is myopic are greater than zero, from our data we know that when we predict that a child is not myopic, the probability that they are actually not myopic is overwhelmingly high (roughly `r round(roc_tradeoff$npv * 100, 0)`%).
+> This is because _most children are not myopic_ and there is not enough evidence to disprove this for your child." 
+
+This is much less ambiguous than the previous hypothetical conversation. 
+
+We can optimize the model for PPV and NPV the same way we did for sensitivity and specificity. However, to do this, the prevalence must be well known for the specific population the model will predict and should remain stable over time. 
+
+For example, @covidcdc calculated COVID-19 cases and deaths and estimated cumulative incidence for March and April 2020. The mortality rate varied geographically. For example, during that period, New York City had an estimated mortality rate of 5.3%, while the rest of New York State had an estimated rate of 2.2%. Thankfully, in 2026, these rates have been much lower. While we recognize that case-fatality proportions vary with testing intensity as much as with risk, the point is that rates differ geographically and temporally.
+
+This illustrates that computations that depend on the event rate can be challenging, as values can change systematically under different conditions and over time. 
+
+## Chapter References {.unnumbered}

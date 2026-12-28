@@ -11,6 +11,10 @@ results_repos <- list(
     repo = "aml4td/forested_data",
     prefixes = "forested_"
   ),
+  myopia = list(
+    repo = "aml4td/myopia",
+    prefixes = "myopia_"
+  ),
   powerlifting = list(
     repo = "aml4td/powerlifting_data",
     prefixes = c("bench_", "weight_lifting")
@@ -220,6 +224,13 @@ forested_results_init <- function(force = FALSE) {
 }
 forested_results_path <- function(file = NULL) {
   results_path("forested", file)
+}
+
+myopia_results_init <- function(force = FALSE) {
+  results_init("myopia", force = force)
+}
+myopia_results_path <- function(file = NULL) {
+  results_path("myopia", file)
 }
 
 powerlifting_results_init <- function(force = FALSE) {
